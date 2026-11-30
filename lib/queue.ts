@@ -200,9 +200,9 @@ export async function addToChaseQueue(user: any) {
     )
 
     const updateSLStart = new Date(`${today}T09:15:59+05:30`)
-    const updateSLEnd = new Date(`${today}T15:30:00+05:30`)
+    const updateSLEnd = new Date(`${today}T15:40:00+05:30`)
 
-    // cron: every minute, 09:16–15:30 IST
+    // cron: every minute, 09:16–15:40 IST
     await chaseQueue.add(
       "updateSL",
       { user },

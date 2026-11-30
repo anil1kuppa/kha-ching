@@ -2,8 +2,8 @@ const http = require("http")
 
 const options = {
   host: "localhost",
-  port: "8080",
-  path: "/api/user",
+  port: process.env.PORT || "3000",
+  path: "/api/health",
   timeout: 5000,
 }
 
@@ -18,7 +18,7 @@ setTimeout(() => {
   })
 
   request.on("error", function (err) {
-    console.log("ERROR")
+    console.error("Startup health check failed:", err.message)
     process.exit(1)
   })
 

@@ -5,12 +5,9 @@ import {
   type ATM_STRANGLE_CONFIG,
   type AvailablePlansConfig,
   COMBINED_SL_EXIT_STRATEGY,
+  type SUBSCRIBE_CHASE_CONFIG,
 } from "../types/plans"
-import type {
-  ATM_STRADDLE_TRADE,
-  ATM_STRANGLE_TRADE,
-  SUPPORTED_TRADE_CONFIG,
-} from "../types/trade"
+import type { ATM_STRADDLE_TRADE, ATM_STRANGLE_TRADE, SUPPORTED_TRADE_CONFIG } from "../types/trade"
 
 import { EXIT_STRATEGIES, STRATEGIES, STRATEGIES_DETAILS } from "./constants"
 
@@ -72,6 +69,9 @@ export function commonOnChangeHandler(
   }
 }
 
+const getRunAt = (runAt, runNow) =>
+  runNow ? dayjs().format() : dayjs(runAt).set("seconds", 0).format()
+
 const getSchedulingApiProps = ({
   isAutoSquareOffEnabled,
   squareOffTime,
@@ -79,7 +79,7 @@ const getSchedulingApiProps = ({
   runNow,
   expireIfUnsuccessfulInMins,
 }) => ({
-  runAt: runNow ? dayjs().format() : dayjs(runAt).set("seconds", 0).format(),
+  runAt: getRunAt(runAt, runNow),
   autoSquareOffProps: isAutoSquareOffEnabled
     ? {
         time: squareOffTime,
@@ -107,11 +107,17 @@ export const formatFormDataForApi = ({
 
   switch (strategy) {
     case STRATEGIES.SUBSCRIBE_CHASE: {
+      const chaseData = data as SUBSCRIBE_CHASE_CONFIG
+      const { lots, runAt, runNow } = chaseData
+
       return {
-        ...(data as any),
-        lots: Number((data as any).lots ?? 1),
+        ...chaseData,
+        lots: Number(lots ?? 1),
+        runAt: getRunAt(runAt, runNow),
+        isAutoSquareOffEnabled: chaseData.isAutoSquareOffEnabled ?? true,
+        squareOffTime: chaseData.squareOffTime ?? getDefaultSquareOffTime(),
         strategy: STRATEGIES.SUBSCRIBE_CHASE,
-      } as any
+      }
     }
 
     case STRATEGIES.ATM_STRADDLE: {
