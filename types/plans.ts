@@ -107,6 +107,8 @@ export interface SUBSCRIBE_CHASE_CONFIG {
   dayOfWeek?: string
   runAt?: string
   runNow?: boolean
+  isAutoSquareOffEnabled: boolean
+  squareOffTime: string | undefined
 }
 
 export type AvailablePlansConfig =
