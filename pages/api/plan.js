@@ -1,6 +1,6 @@
-import { eq } from "drizzle-orm"
+import { desc, eq } from "drizzle-orm"
 import { db } from "../../lib/drizzle"
-import { tradePlans } from "../../lib/schema"
+import { jobExecutions, tradePlans } from "../../lib/schema"
 import logger from "../../lib/logger"
 import withSession from "../../lib/session"
 
@@ -124,8 +124,38 @@ export default withSession(async (req, res) => {
     }
 
     if (req.method === "DELETE") {
-      await db.delete(tradePlans).where(eq(tradePlans.id, config.id))
-      return res.json({ success: true })
+      const linkedExecutions = await db
+        .select({
+          id: jobExecutions.id,
+          runAt: jobExecutions.runAt,
+          status: jobExecutions.status,
+          strategy: jobExecutions.strategy,
+          lots: jobExecutions.lots,
+        })
+        .from(jobExecutions)
+        .where(eq(jobExecutions.planRef, config.id))
+        .orderBy(desc(jobExecutions.runAt))
+
+      if (!config.confirm) {
+        return res.json({ requiresApproval: true, executions: linkedExecutions })
+      }
+
+      await db.transaction(async tx => {
+        if (config.deleteJobs) {
+          await tx.delete(jobExecutions).where(eq(jobExecutions.planRef, config.id))
+        } else {
+          await tx
+            .update(jobExecutions)
+            .set({ planRef: null })
+            .where(eq(jobExecutions.planRef, config.id))
+        }
+        await tx.delete(tradePlans).where(eq(tradePlans.id, config.id))
+      })
+      return res.json({
+        success: true,
+        deletedJobs: config.deleteJobs ? linkedExecutions.length : 0,
+        unlinked: config.deleteJobs ? 0 : linkedExecutions.length,
+      })
     }
 
     const results = await db

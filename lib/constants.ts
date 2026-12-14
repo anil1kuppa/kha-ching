@@ -12,9 +12,45 @@ export enum INSTRUMENTS {
   FINNIFTY = "FINNIFTY",
 }
 
-export const CHASE_STATUS = Object.fromEntries(
-  chaseStatusEnum.enumValues.map(v => [v, v])
-) as { [K in (typeof chaseStatusEnum.enumValues)[number]]: K }
+export const CHASE_STATUS = Object.fromEntries(chaseStatusEnum.enumValues.map(v => [v, v])) as {
+  [K in (typeof chaseStatusEnum.enumValues)[number]]: K
+}
+
+export enum CHASE_STRATEGY {
+  NIFTY_FUTURES = "NIFTY_FUTURES",
+  NIFTY_SPOT = "NIFTY_SPOT",
+}
+
+export const CHASE_STATUS_ID = {
+  [CHASE_STRATEGY.NIFTY_FUTURES]: 1,
+  [CHASE_STRATEGY.NIFTY_SPOT]: 2,
+} as const
+
+export const NIFTY_SPOT_INSTRUMENT = {
+  tradingsymbol: "NIFTY 50",
+  instrument_token: 256265,
+  lot_size: 1,
+} as const
+
+export const CHASE_SYNTHETIC_TAG = "chase_synthetic_futures"
+
+export enum ORDER_STATUS {
+  PUT_ORDER_REQ_RECEIVED = "PUT ORDER REQ RECEIVED",
+  VALIDATION_PENDING = "VALIDATION PENDING",
+  OPEN_PENDING = "OPEN PENDING",
+  MODIFY_VALIDATION_PENDING = "MODIFY VALIDATION PENDING",
+  MODIFY_PENDING = "MODIFY PENDING",
+  TRIGGER_PENDING = "TRIGGER PENDING",
+  CANCEL_PENDING = "CANCEL PENDING",
+  AMO_REQ_RECEIVED = "AMO REQ RECEIVED",
+  OPEN = "OPEN",
+  COMPLETE = "COMPLETE",
+  REJECTED = "REJECTED",
+  CANCELLED = "CANCELLED",
+  LAPSED = "LAPSED",
+}
+
+export type KiteOrderStatus = `${ORDER_STATUS}`
 
 export enum TRANSACTION_TYPE {
   BUY = "BUY",
@@ -71,7 +107,16 @@ export enum STRATEGIES {
   ATM_STRADDLE = "ATM_STRADDLE",
   ATM_STRANGLE = "ATM_STRANGLE",
   SUBSCRIBE_CHASE = "SUBSCRIBE_CHASE",
+  SUBSCRIBE_CHASE_SYNTHETIC_FUTURES = "SUBSCRIBE_CHASE_SYNTHETIC_FUTURES",
 }
+
+export const isChaseStrategy = (
+  strategy?: string
+): strategy is
+  | STRATEGIES.SUBSCRIBE_CHASE
+  | STRATEGIES.SUBSCRIBE_CHASE_SYNTHETIC_FUTURES =>
+  strategy === STRATEGIES.SUBSCRIBE_CHASE ||
+  strategy === STRATEGIES.SUBSCRIBE_CHASE_SYNTHETIC_FUTURES
 
 export enum EXIT_STRATEGIES {
   INDIVIDUAL_LEG_SLM_1X = "INDIVIDUAL_LEG_SLM_1X",
@@ -247,6 +292,13 @@ export const STRATEGIES_DETAILS = {
       lots: 1,
     },
   },
+  [STRATEGIES.SUBSCRIBE_CHASE_SYNTHETIC_FUTURES]: {
+    heading: "Chase Synthetic Futures",
+    defaultRunAt: dayjs().set("hour", 9).set("minutes", 16).set("seconds", 0).format(),
+    defaultFormState: {
+      lots: 1,
+    },
+  },
 }
 
 export const ROLLBACK_KEY_MAP = {
@@ -307,5 +359,3 @@ export const SUBSCRIBER_TYPE = {
 
 export const ACCESSTOKEN = "accessToken"
 export const TRADES = "trades"
-
-export const STATUS_TRIGGER_PENDING = "TRIGGER PENDING" as const

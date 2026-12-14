@@ -1,4 +1,5 @@
 import { and, desc, eq, sql } from "drizzle-orm"
+import { STRATEGIES } from "./constants"
 import { db } from "./drizzle"
 import logger from "./logger"
 import { accesstoken, chaseLog, chaseStatus, ema, jobExecutions, transactions } from "./schema"
@@ -39,6 +40,7 @@ export type ChaseStatusRow = {
   stoploss: number | null
   entryPoint: number | null
   isSignalBreachingTolerance: boolean | null
+  strategy: string | null
 }
 
 /**
@@ -141,7 +143,7 @@ export async function insertMultipleTransactions(
     const result = await db
       .insert(transactions)
       .values(values)
-      .onConflictDoNothing()
+      .onConflictDoNothing({ target: transactions.orderId })
       .returning({ id: transactions.id })
 
     const inserted = result.length
@@ -274,20 +276,22 @@ export async function insertEma(row: {
 }
 
 /**
- * Fetches the singleton chase-status row (id = 1), or null if it hasn't been created yet.
+ * Fetches one chase-status row. Defaults to the Nifty futures row (id = 1).
  */
-export async function getChaseStatus(): Promise<ChaseStatusRow | null> {
+export async function getChaseStatus(id = 1): Promise<ChaseStatusRow | null> {
   const [row] = await db
     .select()
     .from(chaseStatus)
-    .where(eq(chaseStatus.id, 1))
+    .where(eq(chaseStatus.id, id))
   return row ?? null
 }
 
 /**
- * Partially updates the singleton chase-status row (id = 1), setting `updatedAt` automatically.
+ * Partially updates one chase-status row, setting `updatedAt` automatically.
+ * `id` is 1 for Nifty futures and 2 for Nifty spot.
  */
 export async function updateChaseStatus(fields: {
+  id: number
   status?: string
   tradingsymbol?: string
   stoploss?: number
@@ -312,7 +316,7 @@ export async function updateChaseStatus(fields: {
         }),
         updatedAt: fields.updatedAt ?? new Date(),
       })
-      .where(eq(chaseStatus.id, 1))
+      .where(eq(chaseStatus.id, fields.id))
     return { success: true }
   } catch (error) {
     logger.error("[updateChaseStatus] error:", error)
@@ -321,15 +325,18 @@ export async function updateChaseStatus(fields: {
 }
 
 /**
- * Returns today's SUBSCRIBE_CHASE job execution (for its lot size), or null if none was scheduled today.
+ * Returns today's chase job execution (for its lot size), or null if none was scheduled today.
+ * Futures reads SUBSCRIBE_CHASE. Spot reads SUBSCRIBE_CHASE_SYNTHETIC_FUTURES.
  */
-export async function getSubscribeChaseJob(): Promise<{ lots: number | null } | null> {
+export async function getSubscribeChaseJob(
+  strategy: STRATEGIES.SUBSCRIBE_CHASE | STRATEGIES.SUBSCRIBE_CHASE_SYNTHETIC_FUTURES
+): Promise<{ lots: number | null } | null> {
   const [row] = await db
     .select({ lots: jobExecutions.lots })
     .from(jobExecutions)
     .where(
       and(
-        eq(jobExecutions.strategy, "SUBSCRIBE_CHASE" as any),
+        eq(jobExecutions.strategy, strategy),
         sql`${jobExecutions.runAt}::date = current_date`
       )
     )

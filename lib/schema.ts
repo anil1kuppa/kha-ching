@@ -47,6 +47,7 @@ export const jobExecutionStrategyEnum = pgEnum("job_execution_strategy", [
   "ATM_STRADDLE",
   "ATM_STRANGLE",
   "SUBSCRIBE_CHASE",
+  "SUBSCRIBE_CHASE_SYNTHETIC_FUTURES",
 ])
 
 export const jobExecutions = pgTable("job_executions", {
@@ -163,7 +164,8 @@ export const chaseStatus = pgTable("chase_status", {
   instrumentToken: integer("instrument_token"),
   stoploss: integer("stoploss"),
   entryPoint: integer("entry_point"),
-  isSignalBreachingTolerance: boolean("is_signal_breaching_tolerance")
+  isSignalBreachingTolerance: boolean("is_signal_breaching_tolerance"),
+  strategy: text("strategy"),
 })
 
 
@@ -192,7 +194,7 @@ export const transactions = pgTable("transactions", {
   quantity: integer("quantity"),
   averagePrice: numeric("average_price"),
   tag: text("tag"),
-  orderId: text("order_id"),
+  orderId: text("order_id").unique(),
   variety: text("variety"),
   orderType: text("order_type"),
   product: text("product"),

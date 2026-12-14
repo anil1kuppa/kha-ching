@@ -2,6 +2,7 @@ import axios from "axios"
 import dayjs from "dayjs"
 import { uniqBy } from "lodash"
 
+import { TRANSACTION_TYPE } from "../../lib/constants"
 import withSession from "../../lib/session"
 import { syncGetKiteInstance, getCurrentExpiryTradingSymbol } from "../../lib/kiteUtils"
 import advancedFormat from "dayjs/plugin/advancedFormat"
@@ -31,7 +32,7 @@ export default withSession(async (req, res) => {
         dayjs(a.order_timestamp).isSame(b.order_timestamp)
           ? a.status === "TRIGGER PENDING"
             ? 1
-            : a.transaction_type === "BUY"
+            : a.transaction_type === TRANSACTION_TYPE.BUY
               ? 1
               : -1
           : dayjs(a.order_timestamp).isBefore(b.order_timestamp)

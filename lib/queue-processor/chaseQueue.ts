@@ -1,38 +1,49 @@
-import { Worker, Job } from "bullmq"
+import { type Job, Worker } from "bullmq"
 import dayjs from "dayjs"
 import type { HistoricalData, Order } from "kiteconnect"
-import logger from "../logger"
-import { CHASE_Q_NAME, redisConnection } from "../queue"
-import { ms, toIst, postToSlack, withRemoteRetry } from "../utils"
+import { generateSignal, getEmaCalculatedInPreviousSlot } from "../chaseSignal"
 import {
-  getFnOExpiries,
-  calculateEma,
-  getPreviousTradingDay,
+  CHASE_STATUS,
+  CHASE_STATUS_ID,
+  CHASE_STRATEGY,
+  NIFTY_SPOT_INSTRUMENT,
+  ORDER_STATUS,
+  STRATEGIES,
+  TRANSACTION_TYPE,
+} from "../constants"
+import {
+  getChaseStatus,
+  getEmaByDate,
+  getLatestEma,
+  getSubscribeChaseJob,
+  insertChaseLog,
+  insertEma,
+  updateChaseStatus,
+} from "../drizzleDbUtils"
+import {
   calculate40EMA,
+  calculateEma,
+  getFnOExpiries,
   getKiteInstance,
+  getNetPositionQty,
+  getPreviousTradingDay,
   placeKiteOrder,
   placeSL,
-  getNetPositionQty,
+  rollOverSyntheticFutures,
 } from "../kiteUtils"
-import {
-  getLatestEma,
-  getEmaByDate,
-  insertEma,
-  getChaseStatus,
-  updateChaseStatus,
-  insertChaseLog,
-  getSubscribeChaseJob,
-} from "../drizzleDbUtils"
-import { CHASE_STATUS, STATUS_TRIGGER_PENDING } from "../constants"
-import { generateSignal, getAcceptedPrevEma } from "../chaseSignal"
+import logger from "../logger"
+import { CHASE_Q_NAME, redisConnection } from "../queue"
+import { ms, postToSlack, toIst, withRemoteRetry } from "../utils"
 
-const OPEN_MINUTES = 9 * 60 + 16   // 9:16 AM IST
-const CLOSE_MINUTES = 15 * 60 + 29  // 3:29 PM IST
-const ROLLOVER_MINUTES = 15 * 60    // 3:00 PM IST
+const OPEN_MINUTES = 9 * 60 + 16 // 9:16 AM IST
+const CLOSE_MINUTES = 15 * 60 + 49 // 3:29 PM IST
+const ROLLOVER_MINUTES = 15 * 60 // 3:00 PM IST
+const SYNTHETIC_ROLLOVER_MINUTES = 14 * 60 + 30 // 2:30 PM IST
+const AFTERNOON_SL_MINUTES = 13 * 60 + 15 // 1:15 PM IST
 
 async function processCalculateEMA(job: Job) {
-  const { user } = job.data as any
-  logger.info(`[processCalculateEMA] job ${job.id}`)
+  const { user, strategy = CHASE_STRATEGY.NIFTY_FUTURES } = job.data as any
+  logger.info(`[processCalculateEMA] job ${job.id} strategy=${strategy}`)
 
   if (!user) {
     logger.error("[processCalculateEMA] missing user payload")
@@ -46,27 +57,44 @@ async function processCalculateEMA(job: Job) {
   }
 
   const now = dayjs()
-
-  const futuresInstruments = await getFnOExpiries("NIFTY", "FUT")
-  if (!futuresInstruments.length) {
-    logger.warn("[processCalculateEMA] no FUT instruments found for NIFTY")
-    return []
+  const isSpot = strategy === CHASE_STRATEGY.NIFTY_SPOT
+  if (!isSpot && strategy !== CHASE_STRATEGY.NIFTY_FUTURES) {
+    logger.error(`[processCalculateEMA] unknown strategy ${strategy}`)
+    return null
   }
 
-  const currentExpiry = dayjs(futuresInstruments[0].expiry).startOf("day")
-  const currentExpiryToday = currentExpiry.isSame(now.startOf("day"), "day")
+  let instruments: any[]
+  if (isSpot) {
+    instruments = [NIFTY_SPOT_INSTRUMENT]
+  } else {
+    const futuresInstruments = await getFnOExpiries("NIFTY", "FUT")
+    if (!futuresInstruments.length) {
+      logger.warn("[processCalculateEMA] no FUT instruments found for NIFTY")
+      return []
+    }
 
-  const instruments =
-    currentExpiryToday && futuresInstruments[1]
-      ? futuresInstruments.slice(0, 2)
-      : [futuresInstruments[0]]
+    const currentExpiry = dayjs(futuresInstruments[0].expiry).startOf("day")
+    const currentExpiryToday = currentExpiry.isSame(now.startOf("day"), "day")
+    instruments =
+      currentExpiryToday && futuresInstruments[1]
+        ? futuresInstruments.slice(0, 2)
+        : [futuresInstruments[0]]
+  }
 
   const results = await Promise.all(
     instruments.map(async instrument => {
       try {
         const prevRow = await getLatestEma(instrument.tradingsymbol)
-        const prevEMA = await getAcceptedPrevEma(prevRow, now, accessToken)
-        logger.info(`[processCalculateEMA] calculating EMA for ${instrument.tradingsymbol} with prev EMA ${prevRow?.ema ?? "null"} and accepted prev EMA ${prevEMA ?? "null"}`)
+        // Use the stored EMA only when it was calculated last hour, or yesterday at 16:15 for the 10:15 run.
+        const prevEMA = await getEmaCalculatedInPreviousSlot(
+          prevRow,
+          now,
+          accessToken,
+          instrument.tradingsymbol
+        )
+        logger.info(
+          `[processCalculateEMA] calculating EMA for ${instrument.tradingsymbol} with latest EMA ${prevRow?.ema ?? "null"} and previous-slot EMA ${prevEMA ?? "null"}`
+        )
         const emaResult = await calculateEma(instrument, prevEMA, accessToken)
         if (!emaResult) {
           logger.warn(
@@ -89,7 +117,9 @@ async function processCalculateEMA(job: Job) {
           lowestLow: emaResult.lowestLow,
           lastClose: emaResult.lastClose,
         })
-        logger.info(`[processCalculateEMA] inserted EMA for ${instrument.tradingsymbol} EMA=${emaResult.ema.toFixed(2)}`)
+        logger.info(
+          `[processCalculateEMA] inserted EMA for ${instrument.tradingsymbol} EMA=${emaResult.ema.toFixed(2)}`
+        )
 
         return {
           tradingsymbol: instrument.tradingsymbol,
@@ -107,18 +137,35 @@ async function processCalculateEMA(job: Job) {
   const filteredResults = results.filter(Boolean)
   const todaysDate = toIst(now).format("YYYY-MM-DD HH:mm:ss")
   if (filteredResults.length) {
-    await generateSignal(filteredResults as any[], todaysDate, accessToken)
+    await generateSignal(
+      filteredResults as any[],
+      todaysDate,
+      accessToken,
+      isSpot ? CHASE_STATUS_ID.NIFTY_SPOT : CHASE_STATUS_ID.NIFTY_FUTURES
+    )
   }
   return filteredResults
 }
 
+/**
+ * Runs every 30 seconds from 09:16 to 15:39 IST for an open chase position.
+ * At the open, and again after 13:15, it moves the stop using the latest EMA.
+ * On expiry day at 15:00 it rolls the futures contract. Between those checks it
+ * watches minute candles for a stop breach or for a pending entry to trigger.
+ * Broker orders are placed only when today's chase plan has lots.
+ */
 async function processUpdateSL(job: Job) {
-  logger.info(`[processUpdateSL] job ${job.id}`)
+  const { strategy = CHASE_STRATEGY.NIFTY_FUTURES } = job.data as { strategy?: string }
+  const chaseStatusId =
+    strategy === CHASE_STRATEGY.NIFTY_SPOT
+      ? CHASE_STATUS_ID.NIFTY_SPOT
+      : CHASE_STATUS_ID.NIFTY_FUTURES
+  logger.info(`[processUpdateSL] job ${job.id} strategy=${strategy} chaseStatusId=${chaseStatusId}`)
 
   const now = dayjs()
   const nowIst = toIst(now)
-  const currentMinutes = nowIst.hour() * 60 + nowIst.minute()
-  logger.info(`[processUpdateSL] current time ${nowIst.format("HH:mm")} (${currentMinutes} minutes); OPEN_MINUTES=${OPEN_MINUTES}, CLOSE_MINUTES=${CLOSE_MINUTES}`);
+  const currentMinutes = nowIst.hour() * 60 + nowIst.minute();
+  // 09:16 through 15:29. The repeatable job runs a little wider than this window.
   if (currentMinutes < OPEN_MINUTES || currentMinutes > CLOSE_MINUTES) {
     logger.info("[processUpdateSL] markets closed, skipping")
     return null
@@ -126,8 +173,10 @@ async function processUpdateSL(job: Job) {
 
   let chaseStatusData: Awaited<ReturnType<typeof getChaseStatus>>
   try {
-    chaseStatusData = await getChaseStatus()
-    logger.info(`[processUpdateSL] chase status: ${JSON.stringify(chaseStatusData)}`)
+    chaseStatusData = await getChaseStatus(chaseStatusId)
+    logger.info(
+      `[processUpdateSL] ${chaseStatusData?.tradingsymbol ?? "none"} chase status: ${JSON.stringify(chaseStatusData)}`
+    )
   } catch (err) {
     logger.error("[processUpdateSL] getChaseStatus threw:", err)
     return null
@@ -137,35 +186,58 @@ async function processUpdateSL(job: Job) {
     return null
   }
 
-  const { status: currentStatus, tradingsymbol, stoploss, entryPoint, instrumentToken, createdAt } =
-    chaseStatusData
+  const {
+    status: currentStatus,
+    tradingsymbol,
+    stoploss,
+    entryPoint,
+    instrumentToken,
+    createdAt,
+  } = chaseStatusData
+  const notifySlack = (message: string) => postToSlack(message, tradingsymbol ?? undefined)
 
-  if (!currentStatus || !tradingsymbol || !instrumentToken||currentStatus === CHASE_STATUS.AWAITING_SIGNAL) {
-    logger.info("[processUpdateSL] no active chase position")
-    return "No active chase position";
+  // Nothing to trail until a signal has armed an entry or a position is open.
+  if (
+    !currentStatus ||
+    !tradingsymbol ||
+    !instrumentToken ||
+    currentStatus === CHASE_STATUS.AWAITING_SIGNAL
+  ) {
+    logger.info(`[processUpdateSL] ${tradingsymbol ?? "none"} no active chase position`)
+    return "No active chase position"
   }
 
   const { user } = job.data as any
   const accessToken = user?.session?.access_token
   if (!accessToken) {
-    logger.error("[processUpdateSL] no access token in job data")
+    logger.error(`[processUpdateSL] ${tradingsymbol} no access token in job data`)
     return null
   }
 
-  const futuresInstruments = await getFnOExpiries("NIFTY", "FUT")
   const kite = getKiteInstance(accessToken)
 
-  const subscribeChaseJob = await getSubscribeChaseJob()
+  const isSpot = strategy === CHASE_STRATEGY.NIFTY_SPOT
+  const planStrategy = isSpot
+    ? STRATEGIES.SUBSCRIBE_CHASE_SYNTHETIC_FUTURES
+    : STRATEGIES.SUBSCRIBE_CHASE
+  const subscribeChaseJob = await getSubscribeChaseJob(planStrategy)
   const isAutomated = subscribeChaseJob !== null && (subscribeChaseJob.lots ?? 0) > 0
   const lots = subscribeChaseJob?.lots ?? 0
-  const activeInstrumentData = futuresInstruments.find((i: any) => i.tradingsymbol === tradingsymbol)
+  const futuresInstruments = isSpot ? [] : await getFnOExpiries("NIFTY", "FUT")
+  const activeInstrumentData = isSpot
+    ? NIFTY_SPOT_INSTRUMENT
+    : futuresInstruments.find((i: any) => i.tradingsymbol === tradingsymbol)
   const lotSize: number = (activeInstrumentData as any)?.lot_size ?? 1
   const quantity = lots * lotSize
 
-  // At open: recalculate EMA on first 2-min candle and update SL
+  // First stop of the session. Runs at 9:16 or later, so a schedule started after the open
+  // still sets it. updatedAt on today's date means that stop was already written.
+  const slUpdatedAt = chaseStatusData.updatedAt ? toIst(chaseStatusData.updatedAt) : null
+  const slSetToday = slUpdatedAt?.format("YYYY-MM-DD") === nowIst.format("YYYY-MM-DD")
   if (
     (currentStatus === CHASE_STATUS.LONG || currentStatus === CHASE_STATUS.SHORT) &&
-    (currentMinutes === OPEN_MINUTES || toIst(chaseStatusData.updatedAt ?? now).format("YYYY-MM-DD") !== nowIst.format("YYYY-MM-DD"))
+    currentMinutes >= OPEN_MINUTES &&
+    !slSetToday
   ) {
     const prevRow = await getLatestEma(tradingsymbol)
 
@@ -173,138 +245,249 @@ async function processUpdateSL(job: Job) {
       await withRemoteRetry(async () => getPreviousTradingDay(accessToken), ms(40))
     )
     const previousTradingDay = previousTradingDayDayjs.format("YYYY-MM-DD")
-    const prevEmaTarget = previousTradingDayDayjs.startOf("day")
-      .set("hour", 16).set("minute", 15).set("second", 0).set("millisecond", 0)
+    const previousCloseEmaAt = previousTradingDayDayjs
+      .startOf("day")
+      .set("hour", 16)
+      .set("minute", 15)
+      .set("second", 0)
+      .set("millisecond", 0)
     const prevRowCreatedAt = prevRow?.createdAt ? toIst(prevRow.createdAt).startOf("minute") : null
-    const isValidPrevRow = prevRowCreatedAt?.isSame(prevEmaTarget) ?? false
+    const emaIsFromPreviousClose = prevRowCreatedAt?.isSame(previousCloseEmaAt) ?? false
 
     let result: { ema: number; lastClose: number; lowestLow: number; highestHigh: number } | null
 
-    if (!isValidPrevRow) {
-      logger.info(`[processUpdateSL] prevRow not from previous trading day at 4:15 PM IST, calculating EMA freshly`)
-      result = await withRemoteRetry(async () =>
-        calculateEma(activeInstrumentData as any, null, accessToken),
+    if (!emaIsFromPreviousClose) {
+      logger.info(
+        `[processUpdateSL] ${tradingsymbol} prevRow not from previous trading day at 4:15 PM IST, calculating EMA freshly`
+      )
+      result = await withRemoteRetry(
+        async () => calculateEma(activeInstrumentData as any, null, accessToken),
         ms(40)
       )
     } else {
-      const candles = (await withRemoteRetry(async () =>
-        kite.getHistoricalData(
-          instrumentToken,
-          "60minute",
-          nowIst.subtract(1, "hour").toDate(),
-          nowIst.toDate()
-        ),
+      const candles = (await withRemoteRetry(
+        async () =>
+          kite.getHistoricalData(
+            instrumentToken,
+            "60minute",
+            nowIst.subtract(1, "hour").toDate(),
+            nowIst.toDate()
+          ),
         ms(40)
       )) as HistoricalData[]
       if (!Array.isArray(candles) || !candles.length) {
         logger.error(`[processUpdateSL] no candles for ${tradingsymbol}`)
         return null
       }
-      result = calculate40EMA(candles, prevRow!.ema)
+      result = calculate40EMA(candles, prevRow!.ema, tradingsymbol)
     }
 
     if (!result) {
-      logger.error("[processUpdateSL] EMA calculation returned null")
+      logger.error(`[processUpdateSL] ${tradingsymbol} EMA calculation returned null`)
       return null
     }
 
     const { ema, lastClose, lowestLow, highestHigh } = result
     const longT1 = Math.round(1.004 * ema)
     const shortT1 = Math.round(0.996 * ema)
-    logger.info(`[processUpdateSL] ema=${ema} lastClose=${lastClose} longT1=${longT1} shortT1=${shortT1}`)
+    logger.info(
+      `[processUpdateSL] ${tradingsymbol} ema=${ema} lastClose=${lastClose} longT1=${longT1} shortT1=${shortT1}`
+    )
 
     const createdAtDate = createdAt ? toIst(createdAt).format("YYYY-MM-DD") : ""
-    logger.info(`[processUpdateSL] previousTradingDay=${previousTradingDay} createdAtDate=${createdAtDate}`)
+    logger.info(
+      `[processUpdateSL] ${tradingsymbol} previousTradingDay=${previousTradingDay} createdAtDate=${createdAtDate}`
+    )
     let newStoploss = stoploss ?? 0
     const netQty = isAutomated && quantity > 0 ? await getNetPositionQty(kite, tradingsymbol) : 0
     const hasPosition = currentStatus === CHASE_STATUS.LONG ? netQty > 0 : netQty < 0
 
+    // Position was opened on the previous session. Tighten or exit from the opening price.
     if (currentStatus === CHASE_STATUS.LONG && previousTradingDay === createdAtDate) {
       if (lastClose >= longT1) {
-        newStoploss = Math.max(newStoploss, ema);
-        logger.info(`[processUpdateSL] Update SL to ${newStoploss} as lastClose>=longSignalT1Tolerance`);
-        await postToSlack(`:zap: Action $chase: Update SL for ${tradingsymbol} to ${newStoploss}`)
-        await updateChaseStatus({ stoploss: newStoploss, updatedAt: new Date(), tradingsymbol, instrumentToken })
+        newStoploss = Math.max(newStoploss, ema)
+        logger.info(
+          `[processUpdateSL] ${tradingsymbol} Update SL to ${newStoploss} as lastClose>=longSignalT1Tolerance`
+        )
+        await notifySlack(`:zap: Action $chase: Update SL for ${tradingsymbol} to ${newStoploss}`)
+        await updateChaseStatus({
+          id: chaseStatusId,
+          stoploss: newStoploss,
+          updatedAt: new Date(),
+          tradingsymbol,
+          instrumentToken,
+        })
         if (isAutomated && quantity > 0) {
-          if (hasPosition) await placeSL(tradingsymbol, "SELL", quantity, accessToken, newStoploss)
-          else logger.info(`[processUpdateSL] no open position for ${tradingsymbol} — skipping SL order`)
+          if (hasPosition) await placeSL(tradingsymbol, TRANSACTION_TYPE.SELL, quantity, accessToken, newStoploss)
+          else
+            logger.info(
+              `[processUpdateSL] no open position for ${tradingsymbol} — skipping SL order`
+            )
         }
       } else if (ema <= lastClose && lastClose <= longT1) {
         const prevDayEma = await getEmaByDate(tradingsymbol, previousTradingDayDayjs.toDate())
         const previousDayLow = prevDayEma?.lowestLow ?? lowestLow
-        logger.info(`[processUpdateSL] previousDayLow: ${previousDayLow}, ema: ${ema}, as chase is long and lastClose is less than longT1`);
-        newStoploss = Math.max(newStoploss, Math.round((previousDayLow + ema) / 2)) ;
-        await postToSlack(`:zap: Action $chase: Update SL for ${tradingsymbol} to ${newStoploss}`)
-        await updateChaseStatus({ stoploss: newStoploss, updatedAt: new Date(), tradingsymbol, instrumentToken })
+        logger.info(
+          `[processUpdateSL] ${tradingsymbol} previousDayLow: ${previousDayLow}, ema: ${ema}, as chase is long and lastClose is less than longT1`
+        )
+        newStoploss = Math.max(newStoploss, Math.round((previousDayLow + ema) / 2))
+        await notifySlack(`:zap: Action $chase: Update SL for ${tradingsymbol} to ${newStoploss}`)
+        await updateChaseStatus({
+          id: chaseStatusId,
+          stoploss: newStoploss,
+          updatedAt: new Date(),
+          tradingsymbol,
+          instrumentToken,
+        })
         if (isAutomated && quantity > 0) {
-          if (hasPosition) await placeSL(tradingsymbol, "SELL", quantity, accessToken, newStoploss)
-          else logger.info(`[processUpdateSL] no open position for ${tradingsymbol} — skipping SL order`)
+          if (hasPosition) await placeSL(tradingsymbol, TRANSACTION_TYPE.SELL, quantity, accessToken, newStoploss)
+          else
+            logger.info(
+              `[processUpdateSL] no open position for ${tradingsymbol} — skipping SL order`
+            )
         }
       } else if (lastClose <= shortT1) {
-        await postToSlack(`:rotating_light: Action $chase: Transaction Alert Exit ${tradingsymbol} AT CMP :stop_sign:`)
+        await notifySlack(
+          `:rotating_light: Action $chase: Transaction Alert Exit ${tradingsymbol} AT CMP :stop_sign:`
+        )
         const { success, error } = await updateChaseStatus({
-          stoploss: lastClose, updatedAt: new Date(), createdAt: new Date(),
-          status: CHASE_STATUS.AWAITING_SIGNAL, tradingsymbol, instrumentToken,
+          id: chaseStatusId,
+          stoploss: lastClose,
+          updatedAt: new Date(),
+          createdAt: new Date(),
+          status: CHASE_STATUS.AWAITING_SIGNAL,
+          tradingsymbol,
+          instrumentToken,
           isSignalBreachingTolerance: false,
         })
         if (success) {
-          await insertChaseLog({ tradingsymbol, transactionType: "SELL", averagePrice: lastClose })
+          await insertChaseLog({ tradingsymbol, transactionType: TRANSACTION_TYPE.SELL, averagePrice: lastClose })
           if (isAutomated && quantity > 0) {
-            if (hasPosition) await placeKiteOrder(accessToken, { tradingsymbol, exchange: "NFO", transaction_type: "SELL", quantity, order_type: "MARKET", product: "NRML", tag: "chase" } as any)
-            else logger.info(`[processUpdateSL] no open position for ${tradingsymbol} — skipping exit order`)
+            if (hasPosition)
+              await placeKiteOrder(accessToken, {
+                tradingsymbol,
+                exchange: "NFO",
+                transaction_type: TRANSACTION_TYPE.SELL,
+                quantity,
+                order_type: "MARKET",
+                product: "NRML",
+                tag: "chase",
+              } as any)
+            else
+              logger.info(
+                `[processUpdateSL] no open position for ${tradingsymbol} — skipping exit order`
+              )
           }
-        } else logger.error("[processUpdateSL] error updating chase_status:", error)
+        } else logger.error(`[processUpdateSL] ${tradingsymbol} error updating chase_status:`, error)
       } else if (shortT1 <= lastClose && lastClose <= ema) {
         newStoploss = Math.max(newStoploss, lowestLow)
-        await postToSlack(`:zap: Action $chase: Update SL for ${tradingsymbol} to ${newStoploss}`)
-        await updateChaseStatus({ stoploss: newStoploss, updatedAt: new Date(), tradingsymbol, instrumentToken })
+        await notifySlack(`:zap: Action $chase: Update SL for ${tradingsymbol} to ${newStoploss}`)
+        await updateChaseStatus({
+          id: chaseStatusId,
+          stoploss: newStoploss,
+          updatedAt: new Date(),
+          tradingsymbol,
+          instrumentToken,
+        })
         if (isAutomated && quantity > 0) {
-          if (hasPosition) await placeSL(tradingsymbol, "SELL", quantity, accessToken, newStoploss)
-          else logger.info(`[processUpdateSL] no open position for ${tradingsymbol} — skipping SL order`)
+          if (hasPosition) await placeSL(tradingsymbol, TRANSACTION_TYPE.SELL, quantity, accessToken, newStoploss)
+          else
+            logger.info(
+              `[processUpdateSL] no open position for ${tradingsymbol} — skipping SL order`
+            )
         }
       }
+    // Same opening adjustment for a short carried from the previous session.
     } else if (currentStatus === CHASE_STATUS.SHORT && previousTradingDay === createdAtDate) {
       if (lastClose <= shortT1) {
         newStoploss = Math.min(newStoploss, ema)
-        await postToSlack(`:zap: Action $chase: Update SL for ${tradingsymbol} to ${newStoploss}`)
-        await updateChaseStatus({ stoploss: newStoploss, updatedAt: new Date(), tradingsymbol, instrumentToken })
+        await notifySlack(`:zap: Action $chase: Update SL for ${tradingsymbol} to ${newStoploss}`)
+        await updateChaseStatus({
+          id: chaseStatusId,
+          stoploss: newStoploss,
+          updatedAt: new Date(),
+          tradingsymbol,
+          instrumentToken,
+        })
         if (isAutomated && quantity > 0) {
-          if (hasPosition) await placeSL(tradingsymbol, "BUY", quantity, accessToken, newStoploss)
-          else logger.info(`[processUpdateSL] no open position for ${tradingsymbol} — skipping SL order`)
+          if (hasPosition) await placeSL(tradingsymbol, TRANSACTION_TYPE.BUY, quantity, accessToken, newStoploss)
+          else
+            logger.info(
+              `[processUpdateSL] no open position for ${tradingsymbol} — skipping SL order`
+            )
         }
       } else if (ema >= lastClose && lastClose >= shortT1) {
         const prevDayEma = await getEmaByDate(tradingsymbol, previousTradingDayDayjs.toDate())
         const previousDayHigh = prevDayEma?.highestHigh ?? highestHigh
-        logger.info('[processUpdateSL] previousDayHigh:', previousDayHigh, 'ema:', ema)
+        logger.info(
+          `[processUpdateSL] ${tradingsymbol} previousDayHigh: ${previousDayHigh}, ema: ${ema}`
+        )
         newStoploss = Math.min(newStoploss, Math.round((previousDayHigh + ema) / 2)) // Previous day high
-        await postToSlack(`:zap: Action $chase: Update SL for ${tradingsymbol} to ${newStoploss}`)
-        await updateChaseStatus({ stoploss: newStoploss, updatedAt: new Date(), tradingsymbol, instrumentToken })
+        await notifySlack(`:zap: Action $chase: Update SL for ${tradingsymbol} to ${newStoploss}`)
+        await updateChaseStatus({
+          id: chaseStatusId,
+          stoploss: newStoploss,
+          updatedAt: new Date(),
+          tradingsymbol,
+          instrumentToken,
+        })
         if (isAutomated && quantity > 0) {
-          if (hasPosition) await placeSL(tradingsymbol, "BUY", quantity, accessToken, newStoploss)
-          else logger.info(`[processUpdateSL] no open position for ${tradingsymbol} — skipping SL order`)
+          if (hasPosition) await placeSL(tradingsymbol, TRANSACTION_TYPE.BUY, quantity, accessToken, newStoploss)
+          else
+            logger.info(
+              `[processUpdateSL] no open position for ${tradingsymbol} — skipping SL order`
+            )
         }
       } else if (longT1 >= lastClose && lastClose >= ema) {
         newStoploss = Math.min(newStoploss, highestHigh)
-        await postToSlack(`:zap: Action $chase: Update SL for ${tradingsymbol} to ${newStoploss}`)
-        await updateChaseStatus({ stoploss: newStoploss, updatedAt: new Date(), tradingsymbol, instrumentToken })
+        await notifySlack(`:zap: Action $chase: Update SL for ${tradingsymbol} to ${newStoploss}`)
+        await updateChaseStatus({
+          id: chaseStatusId,
+          stoploss: newStoploss,
+          updatedAt: new Date(),
+          tradingsymbol,
+          instrumentToken,
+        })
         if (isAutomated && quantity > 0) {
-          if (hasPosition) await placeSL(tradingsymbol, "BUY", quantity, accessToken, newStoploss)
-          else logger.info(`[processUpdateSL] no open position for ${tradingsymbol} — skipping SL order`)
+          if (hasPosition) await placeSL(tradingsymbol, TRANSACTION_TYPE.BUY, quantity, accessToken, newStoploss)
+          else
+            logger.info(
+              `[processUpdateSL] no open position for ${tradingsymbol} — skipping SL order`
+            )
         }
       } else if (lastClose >= longT1) {
-        await postToSlack(`:rotating_light: Action $chase: Transaction Alert Exit ${tradingsymbol} AT CMP :stop_sign:`)
+        await notifySlack(
+          `:rotating_light: Action $chase: Transaction Alert Exit ${tradingsymbol} AT CMP :stop_sign:`
+        )
         const { success, error } = await updateChaseStatus({
-          stoploss: newStoploss, updatedAt: new Date(), createdAt: new Date(),
-          status: CHASE_STATUS.AWAITING_SIGNAL, tradingsymbol, instrumentToken,
+          id: chaseStatusId,
+          stoploss: newStoploss,
+          updatedAt: new Date(),
+          createdAt: new Date(),
+          status: CHASE_STATUS.AWAITING_SIGNAL,
+          tradingsymbol,
+          instrumentToken,
           isSignalBreachingTolerance: false,
         })
         if (success) {
-          await insertChaseLog({ tradingsymbol, transactionType: "BUY", averagePrice: lastClose })
+          await insertChaseLog({ tradingsymbol, transactionType: TRANSACTION_TYPE.BUY, averagePrice: lastClose })
           if (isAutomated && quantity > 0) {
-            if (hasPosition) await placeKiteOrder(accessToken, { tradingsymbol, exchange: "NFO", transaction_type: "BUY", quantity, order_type: "MARKET", product: "NRML", tag: "chase" } as any)
-            else logger.info(`[processUpdateSL] no open position for ${tradingsymbol} — skipping exit order`)
+            if (hasPosition)
+              await placeKiteOrder(accessToken, {
+                tradingsymbol,
+                exchange: "NFO",
+                transaction_type: TRANSACTION_TYPE.BUY,
+                quantity,
+                order_type: "MARKET",
+                product: "NRML",
+                tag: "chase",
+              } as any)
+            else
+              logger.info(
+                `[processUpdateSL] no open position for ${tradingsymbol} — skipping exit order`
+              )
           }
-        } else logger.error("[processUpdateSL] error updating chase_status:", error)
+        } else logger.error(`[processUpdateSL] ${tradingsymbol} error updating chase_status:`, error)
       }
     } else {
       // Different day — update SL to EMA
@@ -312,23 +495,119 @@ async function processUpdateSL(job: Job) {
         currentStatus === CHASE_STATUS.LONG
           ? Math.max(newStoploss, ema)
           : Math.min(newStoploss, ema)
-      await postToSlack(`:zap: Action $chase: Update SL for ${tradingsymbol} to ${newStoploss}`)
+      await notifySlack(`:zap: Action $chase: Update SL for ${tradingsymbol} to ${newStoploss}`)
       const { success, error } = await updateChaseStatus({
-        stoploss: newStoploss, updatedAt: new Date(), tradingsymbol, instrumentToken,
+        id: chaseStatusId,
+        stoploss: newStoploss,
+        updatedAt: new Date(),
+        tradingsymbol,
+        instrumentToken,
         isSignalBreachingTolerance: false,
       })
       if (success) {
         if (isAutomated && quantity > 0) {
-          if (hasPosition) await placeSL(tradingsymbol, currentStatus === CHASE_STATUS.LONG ? "SELL" : "BUY", quantity, accessToken, newStoploss)
-          else logger.info(`[processUpdateSL] no open position for ${tradingsymbol} — skipping SL order`)
+          if (hasPosition)
+            await placeSL(
+              tradingsymbol,
+              currentStatus === CHASE_STATUS.LONG ? TRANSACTION_TYPE.SELL : TRANSACTION_TYPE.BUY,
+              quantity,
+              accessToken,
+              newStoploss
+            )
+          else
+            logger.info(
+              `[processUpdateSL] no open position for ${tradingsymbol} — skipping SL order`
+            )
         }
-      } else logger.error("[processUpdateSL] error updating chase_status:", error)
+      } else logger.error(`[processUpdateSL] ${tradingsymbol} error updating chase_status:`, error)
     }
 
     return { stoploss: newStoploss }
   }
-  const currentExpiry = dayjs(activeInstrumentData.expiry)?.startOf("day")
-  const currentExpiryToday = currentExpiry.isSame(now.startOf("day"), "day")
+
+  // After 13:15, trail the stop to the latest EMA once for a position opened on an earlier day.
+  if (
+    (currentStatus === CHASE_STATUS.LONG || currentStatus === CHASE_STATUS.SHORT) &&
+    currentMinutes > AFTERNOON_SL_MINUTES
+  ) {
+    const createdAtDate = createdAt ? toIst(createdAt).format("YYYY-MM-DD") : ""
+    const updatedAtIst = toIst(chaseStatusData.updatedAt ?? now)
+    const updatedAtMinutes = updatedAtIst.hour() * 60 + updatedAtIst.minute()
+    const updatedToday = updatedAtIst.format("YYYY-MM-DD") === nowIst.format("YYYY-MM-DD")
+    const alreadyAdjusted = updatedToday && updatedAtMinutes > AFTERNOON_SL_MINUTES
+
+    if (createdAtDate !== nowIst.format("YYYY-MM-DD") && !alreadyAdjusted) {
+      const prevRow = await getLatestEma(tradingsymbol)
+      if (!prevRow) {
+        logger.error(`[processUpdateSL] ${tradingsymbol} no EMA row for the 13:15 stop update`)
+        return null
+      }
+      const candles = (await withRemoteRetry(
+        async () =>
+          kite.getHistoricalData(
+            instrumentToken,
+            "60minute",
+            nowIst.subtract(1, "hour").toDate(),
+            nowIst.toDate()
+          ),
+        ms(40)
+      )) as HistoricalData[]
+      if (!Array.isArray(candles) || !candles.length) {
+        logger.error(`[processUpdateSL] ${tradingsymbol} no candles for the 13:15 EMA update`)
+        return null
+      }
+      const emaResult = calculate40EMA(candles, prevRow.ema, tradingsymbol)
+      if (!emaResult) {
+        logger.error(`[processUpdateSL] ${tradingsymbol} 13:15 EMA calculation returned null`)
+        return null
+      }
+      const newStoploss =
+        currentStatus === CHASE_STATUS.LONG
+          ? Math.max(emaResult.ema, stoploss ?? 0)
+          : Math.min(emaResult.ema, stoploss ?? 0)
+      logger.info(
+        `[processUpdateSL] ${tradingsymbol} after 13:15, updating SL to ${newStoploss}`
+      )
+      await notifySlack(
+        `:shield: Action $chase: Chase is currently ${currentStatus}, update the stoploss to ${newStoploss} for symbol:${tradingsymbol}`
+      )
+      const { success, error } = await updateChaseStatus({
+        id: chaseStatusId,
+        stoploss: newStoploss,
+        updatedAt: new Date(),
+        tradingsymbol,
+        instrumentToken,
+      })
+      if (!success) {
+        logger.error(`[processUpdateSL] ${tradingsymbol} error updating chase_status:`, error)
+      } else if (isAutomated && quantity > 0) {
+        const netQty = await getNetPositionQty(kite, tradingsymbol)
+        const hasPosition = currentStatus === CHASE_STATUS.LONG ? netQty > 0 : netQty < 0
+        if (hasPosition) {
+          await placeSL(
+            tradingsymbol,
+            currentStatus === CHASE_STATUS.LONG ? TRANSACTION_TYPE.SELL : TRANSACTION_TYPE.BUY,
+            quantity,
+            accessToken,
+            newStoploss
+          )
+        } else {
+          logger.info(
+            `[processUpdateSL] no open position for ${tradingsymbol} — skipping SL order`
+          )
+        }
+      }
+      return { stoploss: newStoploss }
+    }
+  }
+
+  const currentExpiry = isSpot ? null : dayjs(activeInstrumentData?.expiry)?.startOf("day")
+  const currentExpiryToday = currentExpiry?.isSame(now.startOf("day"), "day") ?? false
+
+  // Synthetic rollover: on weekly expiry, exit the expiring pair and open next week.
+  if (isSpot && currentMinutes === SYNTHETIC_ROLLOVER_MINUTES) {
+    await rollOverSyntheticFutures(accessToken)
+  }
 
   // Rollover: switch to next month's contract
   if (
@@ -344,11 +623,14 @@ async function processUpdateSL(job: Job) {
       return null
     }
     const newStoploss = emaResult.ema
-    logger.info(`[processUpdateSL] Rollover to ${nextInstrument.tradingsymbol} with new SL ${newStoploss}`)
-    await postToSlack(
+    logger.info(
+      `[processUpdateSL] Rollover to ${nextInstrument.tradingsymbol} with new SL ${newStoploss}`
+    )
+    await notifySlack(
       `:repeat: Action $chase: Transaction Alert, Rollover to :arrow_right: ${nextInstrument.tradingsymbol}, Chase is now *${currentStatus}* with stoploss: *${newStoploss}* :shield:`
     )
     const { success, error } = await updateChaseStatus({
+      id: chaseStatusId,
       stoploss: newStoploss,
       updatedAt: new Date(),
       createdAt: new Date(),
@@ -358,44 +640,70 @@ async function processUpdateSL(job: Job) {
       entryPoint: emaResult.lastClose,
     })
     if (!success) {
-      logger.error("[processUpdateSL] error updating chase_status on rollover:", error)
+      logger.error(
+        `[processUpdateSL] ${tradingsymbol} error updating chase_status on rollover to ${nextInstrument.tradingsymbol}:`,
+        error
+      )
       return null
     }
     const ltpData = await kite.getLTP(`NFO:${tradingsymbol}`)
     const ltp = (ltpData as any)[`NFO:${tradingsymbol}`]?.last_price ?? 0
     await insertChaseLog({
       tradingsymbol,
-      transactionType: currentStatus === CHASE_STATUS.SHORT ? "BUY" : "SELL",
+      transactionType: currentStatus === CHASE_STATUS.SHORT ? TRANSACTION_TYPE.BUY : TRANSACTION_TYPE.SELL,
       averagePrice: ltp,
     })
     await insertChaseLog({
       tradingsymbol: nextInstrument.tradingsymbol,
-      transactionType: currentStatus === CHASE_STATUS.SHORT ? "SELL" : "BUY",
+      transactionType: currentStatus === CHASE_STATUS.SHORT ? TRANSACTION_TYPE.SELL : TRANSACTION_TYPE.BUY,
       averagePrice: emaResult.lastClose,
     })
     if (isAutomated && quantity > 0) {
       const rolloverNetQty = await getNetPositionQty(kite, tradingsymbol)
       if (rolloverNetQty === 0) {
-        logger.info(`[processUpdateSL] no open position for ${tradingsymbol} — skipping rollover orders`)
+        logger.info(
+          `[processUpdateSL] no open position for ${tradingsymbol} — skipping rollover orders`
+        )
       } else {
         const newLotSize: number = (nextInstrument as any)?.lot_size ?? lotSize
         const newQuantity = lots * newLotSize
-        const exitSide = currentStatus === CHASE_STATUS.LONG ? "SELL" : "BUY"
-        const entrySide = currentStatus === CHASE_STATUS.LONG ? "BUY" : "SELL"
+        const exitSide = currentStatus === CHASE_STATUS.LONG ? TRANSACTION_TYPE.SELL : TRANSACTION_TYPE.BUY
+        const entrySide = currentStatus === CHASE_STATUS.LONG ? TRANSACTION_TYPE.BUY : TRANSACTION_TYPE.SELL
         const allOrders = (await kite.getOrders()) as Order[]
         const existingSLOrder = allOrders.find(
           o =>
             o.tradingsymbol === tradingsymbol &&
             o.transaction_type === exitSide &&
-            o.status === STATUS_TRIGGER_PENDING
+            o.status === ORDER_STATUS.TRIGGER_PENDING
         )
         if (existingSLOrder) {
-          await kite.modifyOrder("regular", existingSLOrder.order_id, { order_type: "MARKET", market_protection: 2 } as any)
-          logger.info(`[processUpdateSL] Converted SL order ${existingSLOrder.order_id} to MARKET for ${tradingsymbol} rollover`)
+          await kite.modifyOrder("regular", existingSLOrder.order_id, {
+            order_type: "MARKET",
+            market_protection: 2,
+          } as any)
+          logger.info(
+            `[processUpdateSL] Converted SL order ${existingSLOrder.order_id} to MARKET for ${tradingsymbol} rollover`
+          )
         } else {
-          await placeKiteOrder(accessToken, { tradingsymbol, exchange: "NFO", transaction_type: exitSide, quantity, order_type: "MARKET", product: "NRML", tag: "chase" } as any)
+          await placeKiteOrder(accessToken, {
+            tradingsymbol,
+            exchange: "NFO",
+            transaction_type: exitSide,
+            quantity,
+            order_type: "MARKET",
+            product: "NRML",
+            tag: "chase",
+          } as any)
         }
-        await placeKiteOrder(accessToken, { tradingsymbol: nextInstrument.tradingsymbol, exchange: "NFO", transaction_type: entrySide, quantity: newQuantity, order_type: "MARKET", product: "NRML", tag: "chase" } as any)
+        await placeKiteOrder(accessToken, {
+          tradingsymbol: nextInstrument.tradingsymbol,
+          exchange: "NFO",
+          transaction_type: entrySide,
+          quantity: newQuantity,
+          order_type: "MARKET",
+          product: "NRML",
+          tag: "chase",
+        } as any)
         await placeSL(nextInstrument.tradingsymbol, exitSide, newQuantity, accessToken, newStoploss)
       }
     }
@@ -412,7 +720,7 @@ async function processUpdateSL(job: Job) {
     const candles = (await kite.getHistoricalData(
       instrumentToken,
       "minute",
-      nowIst.subtract(5, "minute").toDate(),
+      nowIst.subtract(2, "minute").toDate(),
       nowIst.toDate()
     )) as HistoricalData[]
     if (!Array.isArray(candles) || !candles.length) {
@@ -421,68 +729,125 @@ async function processUpdateSL(job: Job) {
     }
 
     const candle = candles[candles.length - 1]
-    logger.info(`[processUpdateSL] last candle date=${candle.date} open=${candle.open} high=${candle.high} low=${candle.low} close=${candle.close}`)
+    logger.info(
+      `[processUpdateSL] ${tradingsymbol} last candle date=${candle.date} open=${candle.open} high=${candle.high} low=${candle.low} close=${candle.close}`
+    )
 
+    // Stop touched: leave the position and wait for the next hourly signal.
     if (currentStatus === CHASE_STATUS.SHORT && candle.high >= (stoploss ?? 0)) {
-        logger.info(`[processUpdateSL] SL breached SHORT for ${tradingsymbol}`)
-        await postToSlack(`:rotating_light: Transaction alert exit_short. Chase is now Awaiting Signal :hourglass_flowing_sand:`)
-        const { success, error } = await updateChaseStatus({
-          status: CHASE_STATUS.AWAITING_SIGNAL, isSignalBreachingTolerance: false,
+      logger.info(`[processUpdateSL] SL breached SHORT for ${tradingsymbol}`)
+      await notifySlack(
+        `:rotating_light: Transaction alert exit_short. Chase is now Awaiting Signal :hourglass_flowing_sand:`
+      )
+      const { success, error } = await updateChaseStatus({
+        id: chaseStatusId,
+        status: CHASE_STATUS.AWAITING_SIGNAL,
+        isSignalBreachingTolerance: false,
+      })
+      if (success)
+        await insertChaseLog({ tradingsymbol, transactionType: TRANSACTION_TYPE.BUY, averagePrice: stoploss ?? 0 })
+      else logger.error(`[processUpdateSL] ${tradingsymbol} error updating chase_status:`, error)
+      return { signal: "TRANSACTION_ALERT", stoploss }
+    } else if (currentStatus === CHASE_STATUS.LONG && candle.low <= (stoploss ?? 0)) {
+      logger.info(`[processUpdateSL] SL breached LONG for ${tradingsymbol}`)
+      await notifySlack(
+        `:rotating_light: Transaction alert exit_long. Chase is now Awaiting Signal :hourglass_flowing_sand:`
+      )
+      const { success, error } = await updateChaseStatus({
+        id: chaseStatusId,
+        status: CHASE_STATUS.AWAITING_SIGNAL,
+        isSignalBreachingTolerance: false,
+      })
+      if (success)
+        await insertChaseLog({
+          tradingsymbol,
+          transactionType: TRANSACTION_TYPE.SELL,
+          averagePrice: stoploss ?? 0,
         })
-        if (success) await insertChaseLog({ tradingsymbol, transactionType: "BUY", averagePrice: stoploss ?? 0 })
-        else logger.error("[processUpdateSL] error updating chase_status:", error)
-        return { signal: "TRANSACTION_ALERT", stoploss }
-      } else if (currentStatus === CHASE_STATUS.LONG && candle.low <= (stoploss ?? 0)) {
-        logger.info(`[processUpdateSL] SL breached LONG for ${tradingsymbol}`)
-        await postToSlack(`:rotating_light: Transaction alert exit_long. Chase is now Awaiting Signal :hourglass_flowing_sand:`)
-        const { success, error } = await updateChaseStatus({
-          status: CHASE_STATUS.AWAITING_SIGNAL, isSignalBreachingTolerance: false,
+      else logger.error(`[processUpdateSL] ${tradingsymbol} error updating chase_status:`, error)
+      return { signal: "TRANSACTION_ALERT", stoploss }
+    // Pending long entry filled. Record the fill and place the protective stop.
+    } else if (currentStatus === CHASE_STATUS.AWAITING_LONG && candle.high >= (entryPoint ?? 0)) {
+      logger.info(`[processUpdateSL] Entry triggered AWAITING_LONG for ${tradingsymbol}`)
+      await notifySlack(`:rocket: Transaction Alert enter_long. Chase is now *Long* :arrow_up:`)
+      const { success, error } = await updateChaseStatus({
+        id: chaseStatusId,
+        status: CHASE_STATUS.LONG,
+        createdAt: new Date(),
+        isSignalBreachingTolerance: false,
+      })
+      if (success) {
+        await insertChaseLog({
+          tradingsymbol,
+          transactionType: TRANSACTION_TYPE.BUY,
+          averagePrice: entryPoint ?? 0,
         })
-        if (success) await insertChaseLog({ tradingsymbol, transactionType: "SELL", averagePrice: stoploss ?? 0 })
-        else logger.error("[processUpdateSL] error updating chase_status:", error)
-        return { signal: "TRANSACTION_ALERT", stoploss }
-      } else if (currentStatus === CHASE_STATUS.AWAITING_LONG && candle.high >= (entryPoint ?? 0)) {
-        logger.info(`[processUpdateSL] Entry triggered AWAITING_LONG for ${tradingsymbol}`)
-        await postToSlack(`:rocket: Transaction Alert enter_long. Chase is now *Long* :arrow_up:`)
-        const { success, error } = await updateChaseStatus({
-          status: CHASE_STATUS.LONG, createdAt: new Date(), isSignalBreachingTolerance: false,
-        })
-        if (success) {
-          await insertChaseLog({ tradingsymbol, transactionType: "BUY", averagePrice: entryPoint ?? 0 })
-          // Entry was placed as SL-M in generateSignal; only place the stop-loss order here
-          if (isAutomated && quantity > 0) {
-            const entryNetQty = await getNetPositionQty(kite, tradingsymbol)
-            if (entryNetQty > 0) {
-              await placeKiteOrder(accessToken, { tradingsymbol, exchange: "NFO", transaction_type: "SELL", quantity, order_type: "SL", product: "NRML", tag: "chase", trigger_price: stoploss ?? 0, price: (stoploss ?? 0) - 5 } as any)
-            } else {
-              logger.info(`[processUpdateSL] no long position for ${tradingsymbol} — entry SL-M may not have filled yet, skipping SL order`)
-            }
+        // Entry was placed as SL-M in generateSignal; only place the stop-loss order here
+        if (isAutomated && quantity > 0) {
+          const entryNetQty = await getNetPositionQty(kite, tradingsymbol)
+          if (entryNetQty > 0) {
+            await placeKiteOrder(accessToken, {
+              tradingsymbol,
+              exchange: "NFO",
+              transaction_type: TRANSACTION_TYPE.SELL,
+              quantity,
+              order_type: "SL",
+              product: "NRML",
+              tag: "chase",
+              trigger_price: stoploss ?? 0,
+              price: (stoploss ?? 0) - 5,
+            } as any)
+          } else {
+            logger.info(
+              `[processUpdateSL] no long position for ${tradingsymbol} — entry SL-M may not have filled yet, skipping SL order`
+            )
           }
-        } else logger.error("[processUpdateSL] error updating chase_status:", error)
-        return { signal: "TRANSACTION_ALERT", stoploss }
-      } else if (currentStatus === CHASE_STATUS.AWAITING_SHORT && candle.low <= (entryPoint ?? 0)) {
-        logger.info(`[processUpdateSL] Entry triggered AWAITING_SHORT for ${tradingsymbol}`)
-        await postToSlack(`:rocket: Transaction Alert enter_short. Chase is now *Short* :arrow_down:`)
-        const { success, error } = await updateChaseStatus({
-          status: CHASE_STATUS.SHORT, createdAt: new Date(), isSignalBreachingTolerance: false,
+        }
+      } else logger.error(`[processUpdateSL] ${tradingsymbol} error updating chase_status:`, error)
+      return { signal: "TRANSACTION_ALERT", stoploss }
+    // Pending short entry filled. Record the fill and place the protective stop.
+    } else if (currentStatus === CHASE_STATUS.AWAITING_SHORT && candle.low <= (entryPoint ?? 0)) {
+      logger.info(`[processUpdateSL] Entry triggered AWAITING_SHORT for ${tradingsymbol}`)
+      await notifySlack(`:rocket: Transaction Alert enter_short. Chase is now *Short* :arrow_down:`)
+      const { success, error } = await updateChaseStatus({
+        id: chaseStatusId,
+        status: CHASE_STATUS.SHORT,
+        createdAt: new Date(),
+        isSignalBreachingTolerance: false,
+      })
+      if (success) {
+        await insertChaseLog({
+          tradingsymbol,
+          transactionType: TRANSACTION_TYPE.SELL,
+          averagePrice: entryPoint ?? 0,
         })
-        if (success) {
-          await insertChaseLog({ tradingsymbol, transactionType: "SELL", averagePrice: entryPoint ?? 0 })
-          // Entry was placed as SL-M in generateSignal; only place the stop-loss order here
-          if (isAutomated && quantity > 0) {
-            const entryNetQty = await getNetPositionQty(kite, tradingsymbol)
-            if (entryNetQty < 0) {
-              await placeKiteOrder(accessToken, { tradingsymbol, exchange: "NFO", transaction_type: "BUY", quantity, order_type: "SL", product: "NRML", tag: "chase", trigger_price: stoploss ?? 0, price: (stoploss ?? 0) + 5 } as any)
-            } else {
-              logger.info(`[processUpdateSL] no short position for ${tradingsymbol} — entry SL-M may not have filled yet, skipping SL order`)
-            }
+        // Entry was placed as SL-M in generateSignal; only place the stop-loss order here
+        if (isAutomated && quantity > 0) {
+          const entryNetQty = await getNetPositionQty(kite, tradingsymbol)
+          if (entryNetQty < 0) {
+            await placeKiteOrder(accessToken, {
+              tradingsymbol,
+              exchange: "NFO",
+              transaction_type: TRANSACTION_TYPE.BUY,
+              quantity,
+              order_type: "SL",
+              product: "NRML",
+              tag: "chase",
+              trigger_price: stoploss ?? 0,
+              price: (stoploss ?? 0) + 5,
+            } as any)
+          } else {
+            logger.info(
+              `[processUpdateSL] no short position for ${tradingsymbol} — entry SL-M may not have filled yet, skipping SL order`
+            )
           }
-        } else logger.error("[processUpdateSL] error updating chase_status:", error)
-        return { signal: "TRANSACTION_ALERT", stoploss }
-      }
+        }
+      } else logger.error(`[processUpdateSL] ${tradingsymbol} error updating chase_status:`, error)
+      return { signal: "TRANSACTION_ALERT", stoploss }
+    }
   }
 
-  logger.info("[processUpdateSL] no action taken")
+  logger.info(`[processUpdateSL] ${tradingsymbol} no action taken`)
   return null
 }
 

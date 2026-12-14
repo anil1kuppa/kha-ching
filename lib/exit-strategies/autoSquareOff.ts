@@ -5,7 +5,7 @@ import type {
   ATM_STRANGLE_TRADE,
   SUPPORTED_TRADE_CONFIG,
 } from "../../types/trade"
-import { USER_OVERRIDE, STATUS_TRIGGER_PENDING } from "../constants"
+import { USER_OVERRIDE, ORDER_STATUS, TRANSACTION_TYPE } from "../constants"
 import { db } from "../drizzle"
 import { patchDbTrade } from "../drizzleDbUtils"
 import { type PlaceOrderParams, placeOrder, syncGetKiteInstance, getCompletedOrdersbyTag, remoteOrderSuccessEnsurer } from "../kiteUtils"
@@ -15,7 +15,7 @@ import { withRemoteRetry } from "../utils"
 
 export async function doDeletePendingOrders(orders: KiteOrder[], kite: any) {
   const allOrders: KiteOrder[] = await withRemoteRetry(() => kite.getOrders())
-  const openOrders: KiteOrder[] = allOrders.filter(order => order.status === STATUS_TRIGGER_PENDING)
+  const openOrders: KiteOrder[] = allOrders.filter(order => order.status === ORDER_STATUS.TRIGGER_PENDING)
 
   const openOrdersForPositions = orders
     .map(order =>
@@ -57,9 +57,9 @@ export async function doSquareOffPositions(
           openPosition.product === order.product &&
           (openPosition.quantity < 0
             ? // openPosition is short order
-              order.transaction_type == "SELL"
+              order.transaction_type == TRANSACTION_TYPE.SELL
             : // long order
-              order.transaction_type == "BUY")
+              order.transaction_type == TRANSACTION_TYPE.BUY)
       )
 
       if (!position) {
@@ -121,9 +121,9 @@ async function squareOffOrder(order: KiteOrder, kite: any) {
       position.product === order.product &&
       (position.quantity < 0
         ? // openPosition is short order
-          order.transaction_type == "SELL"
+          order.transaction_type == TRANSACTION_TYPE.SELL
         : // long order
-          order.transaction_type == "BUY")
+          order.transaction_type == TRANSACTION_TYPE.BUY)
   )
 
   if (openPositionsforOrders.length == 0) {
@@ -172,7 +172,7 @@ export async function squareOffTag(orderTag: string, kite: any): Promise<any> {
   for (const summary of orderSummarybyTag) {
     for (const openOrder of allOrders.filter(
       order =>
-        order.status === STATUS_TRIGGER_PENDING &&
+        order.status === ORDER_STATUS.TRIGGER_PENDING &&
         order.tag === orderTag &&
         order.tradingsymbol === summary.tradingsymbol
     )) {
@@ -194,8 +194,8 @@ export async function squareOffTag(orderTag: string, kite: any): Promise<any> {
         order.tag === orderTag &&
         order.tradingsymbol === summary.tradingsymbol &&
         (summary.quantity > 0
-          ? order.transaction_type === "BUY"
-          : order.transaction_type === "SELL")
+          ? order.transaction_type === TRANSACTION_TYPE.BUY
+          : order.transaction_type === TRANSACTION_TYPE.SELL)
     )) {
       await squareOffOrder(order, kite)
     }
@@ -214,7 +214,7 @@ export async function cancelCoOrders(user): Promise<any> {
   const kite = syncGetKiteInstance(user)
   const allOrders: KiteOrder[] = await withRemoteRetry(() => kite.getOrders())
   const openOrders: KiteOrder[] = allOrders.filter(
-    order => order.status === STATUS_TRIGGER_PENDING && order.variety === kite.VARIETY_CO
+    order => order.status === ORDER_STATUS.TRIGGER_PENDING && order.variety === kite.VARIETY_CO
   )
   await Promise.all(
     openOrders

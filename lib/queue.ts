@@ -3,6 +3,7 @@ import dayjs from "dayjs"
 import IORedis from "ioredis"
 import { v4 as uuidv4 } from "uuid"
 
+import { CHASE_STRATEGY } from "./constants"
 import logger from "./logger"
 import {
   getBackoffStrategy,
@@ -167,55 +168,95 @@ export async function addToCoSquareOff(user) {
 }
 export async function addToAncillaryQueue(user) {
   const today = dayjs().format("YYYY-MM-DD")
-  const marketClosing = dayjs().set("hours", 15).set("minutes", 30).set("seconds", 0)
+  // Hourly through the session so same-day fills are in transactions before an exit.
+  // startDate is one minute early so 10:00 is included. endDate is one minute late so 16:00 is included.
+  const startDate = new Date(`${today}T09:59:00+05:30`)
+  const endDate = new Date(`${today}T16:01:00+05:30`)
 
-  return ancillaryQueue.add(`${ANCILLARY_Q_NAME}_${today}`, user, {
-    delay: marketClosing.diff(dayjs()),
+  return ancillaryQueue.add("orderbookSync", user, {
     jobId: `ancillary-${today}`,
+    repeat: {
+      pattern: "0 10-16 * * *",
+      startDate,
+      endDate,
+      tz: "Asia/Kolkata",
+    },
   })
 }
 
 export const cleanupQueues = async () =>
   await Promise.all(allQueues.map(async queue => await queue.obliterate({ force: true })))
 
+/**
+ * Schedules today's chase jobs. Called once when a chase plan is run.
+ * Two hourly EMA jobs share the name "calculateEMA" and the same cron, so each
+ * strategy has its own jobId. updateSL is a separate job that trails the futures and spot stops.
+ */
 export async function addToChaseQueue(user: any) {
   try {
-    const today = dayjs().format("YYYY-MM-DD") // just the date part
+    const today = dayjs().format("YYYY-MM-DD")
 
+    // Hourly EMA window: 10:15–16:15 IST. startDate is one minute early so 10:15 is included.
     const startDate = new Date(`${today}T10:14:00+05:30`)
     const endDate = new Date(`${today}T16:15:00+05:30`)
 
-    // cron: every hour at :15, 10:15–16:15 IST
+    // Futures and spot both fire at minute 15. The jobId keeps the two schedulers apart.
+    const emaRepeat = {
+      pattern: "15 10-16 * * *",
+      startDate: startDate,
+      endDate: endDate,
+      tz: "Asia/Kolkata",
+    }
+    // Nifty futures EMA. Also drives generateSignal for the futures chase row.
     await chaseQueue.add(
       "calculateEMA",
-      { user },
+      { user, strategy: CHASE_STRATEGY.NIFTY_FUTURES },
       {
-        repeat: {
-          pattern: "15 10-16 * * *",
-          startDate: startDate,
-          endDate: endDate,
-          tz: "Asia/Kolkata",
-        },
+        jobId: CHASE_STRATEGY.NIFTY_FUTURES,
+        repeat: emaRepeat,
+      }
+    )
+    // Nifty spot EMA. Drives generateSignal for the synthetic-futures chase row.
+    await chaseQueue.add(
+      "calculateEMA",
+      { user, strategy: CHASE_STRATEGY.NIFTY_SPOT },
+      {
+        jobId: CHASE_STRATEGY.NIFTY_SPOT,
+        repeat: emaRepeat,
       }
     )
 
+    // Stop checks from 09:16 through 15:40 IST. startDate is just before 09:16 so the first tick is included.
     const updateSLStart = new Date(`${today}T09:15:59+05:30`)
     const updateSLEnd = new Date(`${today}T15:40:00+05:30`)
 
-    // cron: every minute, 09:16–15:40 IST
+    // Every 30 seconds. Trails and exits the open futures and spot chase positions.
     await chaseQueue.add(
       "updateSL",
-      { user },
+      { user ,strategy: CHASE_STRATEGY.NIFTY_FUTURES },
       {
-          repeat: {
-          pattern: "0 * 9-15 * * *",
+        jobId: CHASE_STRATEGY.NIFTY_FUTURES,
+        repeat: {
+          pattern: "0/30 * 9-15 * * *",
           startDate: updateSLStart,
           endDate: updateSLEnd,
           tz: "Asia/Kolkata",
         },
       }
     )
-
+    await chaseQueue.add(
+      "updateSL",
+      { user ,strategy: CHASE_STRATEGY.NIFTY_SPOT },
+      {
+        jobId: CHASE_STRATEGY.NIFTY_SPOT,
+        repeat: {
+          pattern: "0/30 * 9-15 * * *",
+          startDate: updateSLStart,
+          endDate: updateSLEnd,
+          tz: "Asia/Kolkata",
+        },
+      }
+    )
     return true
   } catch (e) {
     logger.error("[queue] addToChaseQueue error", e)

@@ -4,4 +4,4 @@ highest_high, lowest_low, last_close)
 	23942, 23900, 23930);
 update chase_status
 set current_status='SHORT',created_at='2026-11-28T15:32:00+05:30',
-last_modified_At='2026-11-28T15:32:00+05:30';
+last_modified_At='2026-11-28T15:32:00+05:30' where id=1;

@@ -7,6 +7,7 @@ import MenuItem from "@mui/material/MenuItem"
 import Select from "@mui/material/Select"
 import ScheduleIcon from "@mui/icons-material/Schedule"
 import axios from "axios"
+import { TRANSACTION_TYPE } from "../../lib/constants"
 import dayjs from "dayjs"
 import React, { useEffect, useState } from "react"
 
@@ -67,7 +68,7 @@ export default function BrokerOrders({ orders, trades, dbOrders }) {
                       size="small"
                       disabled={order.status !== "COMPLETE"}
                       label={order.transaction_type}
-                      color={order.transaction_type === "SELL" ? "primary" : "secondary"}
+                      color={order.transaction_type === TRANSACTION_TYPE.SELL ? "primary" : "secondary"}
                     />
                   </div>
                   <Typography variant="body2">

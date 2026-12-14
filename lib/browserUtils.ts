@@ -106,7 +106,8 @@ export const formatFormDataForApi = ({
     combinedExitStrategy === COMBINED_SL_EXIT_STRATEGY.EXIT_ALL
 
   switch (strategy) {
-    case STRATEGIES.SUBSCRIBE_CHASE: {
+    case STRATEGIES.SUBSCRIBE_CHASE:
+    case STRATEGIES.SUBSCRIBE_CHASE_SYNTHETIC_FUTURES: {
       const chaseData = data as SUBSCRIBE_CHASE_CONFIG
       const { lots, runAt, runNow } = chaseData
 
@@ -116,7 +117,7 @@ export const formatFormDataForApi = ({
         runAt: getRunAt(runAt, runNow),
         isAutoSquareOffEnabled: chaseData.isAutoSquareOffEnabled ?? true,
         squareOffTime: chaseData.squareOffTime ?? getDefaultSquareOffTime(),
-        strategy: STRATEGIES.SUBSCRIBE_CHASE,
+        strategy: chaseData.strategy,
       }
     }
 

@@ -7,7 +7,7 @@ import { db } from "../../lib/drizzle"
 import { desc, eq, sql } from "drizzle-orm"
 import { jobExecutions } from "../../lib/schema"
 
-import { JOB_EXECUTION_STATUS } from "../../lib/constants"
+import { isChaseStrategy, JOB_EXECUTION_STATUS } from "../../lib/constants"
 import logger from "../../lib/logger"
 
 import withSession from "../../lib/session"
@@ -115,7 +115,7 @@ export default withSession(async (req, res) => {
     }
 
     try {
-      if (executionData.strategy === "SUBSCRIBE_CHASE") {
+      if (isChaseStrategy(executionData.strategy)) {
         await addToChaseQueue(user)
         await db
           .update(jobExecutions)

@@ -8,6 +8,7 @@ import {
   INSTRUMENT_DETAILS,
   type INSTRUMENT_PROPERTIES,
   PRODUCT_TYPE,
+  TRANSACTION_TYPE,
   VOLATILITY_TYPE,
 } from "../constants"
 import { doSquareOffPositions } from "../exit-strategies/autoSquareOff"
@@ -171,7 +172,7 @@ export const createOrder = ({
   lotSize: number
   user: SignalXUser
   orderTag: string
-  transactionType?: "BUY" | "SELL"
+  transactionType?: TRANSACTION_TYPE
   productType: PRODUCT_TYPE
 }): KiteOrder => {
   const kite = syncGetKiteInstance(user)
@@ -179,7 +180,7 @@ export const createOrder = ({
     tradingsymbol: symbol,
     quantity: lotSize * lots,
     exchange: kite.EXCHANGE_NFO,
-    transaction_type: transactionType ?? kite.TRANSACTION_TYPE_SELL,
+    transaction_type: transactionType ?? TRANSACTION_TYPE.SELL,
     order_type: kite.ORDER_TYPE_MARKET,
     product: productType,
     validity: kite.VALIDITY_DAY,

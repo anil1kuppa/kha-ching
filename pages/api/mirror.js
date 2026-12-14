@@ -1,5 +1,6 @@
 import axios from "axios"
 import { KiteConnect } from "kiteconnect"
+import { TRANSACTION_TYPE } from "../../lib/constants"
 import { placeOrder } from "../../lib/kiteUtils"
 
 import withSession from "../../lib/session"
@@ -144,7 +145,7 @@ const testPayload = {
   tradingsymbol: "BANKNIFTY21JUN40000CE",
   instrument_token: 11247618,
   order_type: "MARKET",
-  transaction_type: "BUY",
+  transaction_type: TRANSACTION_TYPE.BUY,
   validity: "DAY",
   product: "MIS",
   quantity: 25,

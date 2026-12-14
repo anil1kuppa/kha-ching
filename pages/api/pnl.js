@@ -1,4 +1,5 @@
 import dayjs from "dayjs"
+import { TRANSACTION_TYPE } from "../../lib/constants"
 import withSession from "../../lib/session"
 import logger from "../../lib/logger"
 import { syncGetKiteInstance, getCompletedOrdersbyTag } from "../../lib/kiteUtils"
@@ -43,9 +44,9 @@ export default withSession(async (req, res) => {
 
     for (const order of taggedOrders) {
       const value = (order.quantity || 0) * (order.average_price || 0)
-      if (order.transaction_type === "BUY") {
+      if (order.transaction_type === TRANSACTION_TYPE.BUY) {
         buyTotal += value
-      } else if (order.transaction_type === "SELL") {
+      } else if (order.transaction_type === TRANSACTION_TYPE.SELL) {
         sellTotal += value
       }
     }

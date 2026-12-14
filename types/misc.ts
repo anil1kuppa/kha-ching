@@ -1,4 +1,4 @@
-import type { STRATEGIES } from "../lib/constants"
+import type { KiteOrderStatus, STRATEGIES, TRANSACTION_TYPE } from "../lib/constants"
 import type { Order, SessionData } from "kiteconnect"
 import type { AvailablePlansConfig } from "./plans"
 
@@ -20,8 +20,8 @@ export interface combinedOrders {
   tradingsymbol: string
   order_id?: string
   average_price?: number
-  transaction_type: "BUY" | "SELL"
-  status?: "COMPLETE" | "REJECTED" | "CANCELLED" | "OPEN" | "TRIGGER PENDING"
+  transaction_type: TRANSACTION_TYPE
+  status?: KiteOrderStatus
   tag: string
 }
 
