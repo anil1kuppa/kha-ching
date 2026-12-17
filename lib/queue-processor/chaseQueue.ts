@@ -29,6 +29,7 @@ import {
   getPreviousTradingDay,
   placeKiteOrder,
   placeSL,
+  placeSyntheticFuturesOrder,
   rollOverSyntheticFutures,
 } from "../kiteUtils"
 import logger from "../logger"
@@ -36,7 +37,7 @@ import { CHASE_Q_NAME, redisConnection } from "../queue"
 import { ms, postToSlack, toIst, withRemoteRetry } from "../utils"
 
 const OPEN_MINUTES = 9 * 60 + 16 // 9:16 AM IST
-const CLOSE_MINUTES = 15 * 60 + 49 // 3:29 PM IST
+const CLOSE_MINUTES = 15 * 60 + 49 // 3:49 PM IST
 const ROLLOVER_MINUTES = 15 * 60 // 3:00 PM IST
 const SYNTHETIC_ROLLOVER_MINUTES = 14 * 60 + 30 // 2:30 PM IST
 const AFTERNOON_SL_MINUTES = 13 * 60 + 15 // 1:15 PM IST
@@ -782,8 +783,10 @@ async function processUpdateSL(job: Job) {
           transactionType: TRANSACTION_TYPE.BUY,
           averagePrice: entryPoint ?? 0,
         })
-        // Entry was placed as SL-M in generateSignal; only place the stop-loss order here
-        if (isAutomated && quantity > 0) {
+        if (isSpot) {
+          await placeSyntheticFuturesOrder(accessToken, CHASE_STATUS.LONG)
+        } else if (isAutomated && quantity > 0) {
+          // Entry was placed as SL-M in generateSignal; only place the stop-loss order here
           const entryNetQty = await getNetPositionQty(kite, tradingsymbol)
           if (entryNetQty > 0) {
             await placeKiteOrder(accessToken, {
@@ -821,8 +824,10 @@ async function processUpdateSL(job: Job) {
           transactionType: TRANSACTION_TYPE.SELL,
           averagePrice: entryPoint ?? 0,
         })
-        // Entry was placed as SL-M in generateSignal; only place the stop-loss order here
-        if (isAutomated && quantity > 0) {
+        if (isSpot) {
+          await placeSyntheticFuturesOrder(accessToken, CHASE_STATUS.SHORT)
+        } else if (isAutomated && quantity > 0) {
+          // Entry was placed as SL-M in generateSignal; only place the stop-loss order here
           const entryNetQty = await getNetPositionQty(kite, tradingsymbol)
           if (entryNetQty < 0) {
             await placeKiteOrder(accessToken, {
