@@ -230,14 +230,14 @@ export async function addToChaseQueue(user: any) {
     const updateSLStart = new Date(`${today}T09:15:59+05:30`)
     const updateSLEnd = new Date(`${today}T15:40:00+05:30`)
 
-    // Every 30 seconds. Trails and exits the open futures and spot chase positions.
+    // Every 10 seconds. Trails and exits the open futures and spot chase positions.
     await chaseQueue.add(
       "updateSL",
       { user ,strategy: CHASE_STRATEGY.NIFTY_FUTURES },
       {
         jobId: CHASE_STRATEGY.NIFTY_FUTURES,
         repeat: {
-          pattern: "0/30 * 9-15 * * *",
+          pattern: "0/10 * 9-15 * * *",
           startDate: updateSLStart,
           endDate: updateSLEnd,
           tz: "Asia/Kolkata",

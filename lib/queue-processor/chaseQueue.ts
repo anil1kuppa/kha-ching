@@ -27,6 +27,7 @@ import {
   getKiteInstance,
   getNetPositionQty,
   getPreviousTradingDay,
+  exitSyntheticFuturesOrder,
   placeKiteOrder,
   placeSL,
   placeSyntheticFuturesOrder,
@@ -363,7 +364,9 @@ async function processUpdateSL(job: Job) {
         })
         if (success) {
           await insertChaseLog({ tradingsymbol, transactionType: TRANSACTION_TYPE.SELL, averagePrice: lastClose })
-          if (isAutomated && quantity > 0) {
+          if (isSpot) {
+            await exitSyntheticFuturesOrder(accessToken)
+          } else if (isAutomated && quantity > 0) {
             if (hasPosition)
               await placeKiteOrder(accessToken, {
                 tradingsymbol,
@@ -472,7 +475,9 @@ async function processUpdateSL(job: Job) {
         })
         if (success) {
           await insertChaseLog({ tradingsymbol, transactionType: TRANSACTION_TYPE.BUY, averagePrice: lastClose })
-          if (isAutomated && quantity > 0) {
+          if (isSpot) {
+            await exitSyntheticFuturesOrder(accessToken)
+          } else if (isAutomated && quantity > 0) {
             if (hasPosition)
               await placeKiteOrder(accessToken, {
                 tradingsymbol,
@@ -745,9 +750,10 @@ async function processUpdateSL(job: Job) {
         status: CHASE_STATUS.AWAITING_SIGNAL,
         isSignalBreachingTolerance: false,
       })
-      if (success)
+      if (success) {
         await insertChaseLog({ tradingsymbol, transactionType: TRANSACTION_TYPE.BUY, averagePrice: stoploss ?? 0 })
-      else logger.error(`[processUpdateSL] ${tradingsymbol} error updating chase_status:`, error)
+        if (isSpot) await exitSyntheticFuturesOrder(accessToken)
+      } else logger.error(`[processUpdateSL] ${tradingsymbol} error updating chase_status:`, error)
       return { signal: "TRANSACTION_ALERT", stoploss }
     } else if (currentStatus === CHASE_STATUS.LONG && candle.low <= (stoploss ?? 0)) {
       logger.info(`[processUpdateSL] SL breached LONG for ${tradingsymbol}`)
@@ -759,13 +765,14 @@ async function processUpdateSL(job: Job) {
         status: CHASE_STATUS.AWAITING_SIGNAL,
         isSignalBreachingTolerance: false,
       })
-      if (success)
+      if (success) {
         await insertChaseLog({
           tradingsymbol,
           transactionType: TRANSACTION_TYPE.SELL,
           averagePrice: stoploss ?? 0,
         })
-      else logger.error(`[processUpdateSL] ${tradingsymbol} error updating chase_status:`, error)
+        if (isSpot) await exitSyntheticFuturesOrder(accessToken)
+      } else logger.error(`[processUpdateSL] ${tradingsymbol} error updating chase_status:`, error)
       return { signal: "TRANSACTION_ALERT", stoploss }
     // Pending long entry filled. Record the fill and place the protective stop.
     } else if (currentStatus === CHASE_STATUS.AWAITING_LONG && candle.high >= (entryPoint ?? 0)) {
