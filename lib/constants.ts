@@ -32,7 +32,7 @@ export const NIFTY_SPOT_INSTRUMENT = {
   lot_size: 1,
 } as const
 
-export const CHASE_SYNTHETIC_TAG = "chase_synthetic_futures"
+export const CHASE_SYNTHETIC_TAG = "chase_synthfutures"
 
 export enum ORDER_STATUS {
   PUT_ORDER_REQ_RECEIVED = "PUT ORDER REQ RECEIVED",

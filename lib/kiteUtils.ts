@@ -1546,6 +1546,8 @@ async function findOpenSyntheticPairs(
     groups.set(key, group)
   }
 
+  logger.info("[findOpenSyntheticPairs] found groups", groups);
+
   const positions = await kite.getPositions()
   const net = (positions.net ?? []) as Array<{
     tradingsymbol: string
@@ -1570,6 +1572,7 @@ async function findOpenSyntheticPairs(
     if (!cePos || !pePos) continue
     open.push({ ce: group.ce, pe: group.pe, ceQty: cePos.quantity, peQty: pePos.quantity })
   }
+  logger.info("[findOpenSyntheticPairs] found open pairs", open);
   return open
 }
 
