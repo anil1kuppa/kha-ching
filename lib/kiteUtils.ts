@@ -18,7 +18,7 @@ import type {
   Variety,
 } from "kiteconnect"
 
-import { and, eq, gte } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import logger from "./logger"
 import type { COMPLETED_BY_TAG } from "./constants"
 import {
@@ -37,7 +37,7 @@ import {
 import { db } from "./drizzle"
 import { allSettled } from "./es6-promise"
 import { getChaseStatus, getSubscribeChaseJob } from "./drizzleDbUtils"
-import { jobExecutions, transactions } from "./schema"
+import { jobExecutions } from "./schema"
 import type { KiteOrder } from "../types/kite"
 import type { SignalXUser } from "../types/misc"
 import { millisecondsTill7, closest, delay, finiteStateChecker, orderStateChecker, RemoteRetryTimeoutError, withRemoteRetry, isMockOrder, ms, toIst } from "./utils"
@@ -1128,6 +1128,8 @@ const getFnOExpiriesRaw = async (
 
 /**
  * Memoized FnO expiry instrument lookup for the configured underlying and type.
+ * length is set explicitly because default parameters make function.length 0,
+ * and memoizee then ignores every argument.
  *
  * @param nfoSymbol - Underlying symbol such as NIFTY, BANKNIFTY, or FINNIFTY.
  * @param instrumentType - Instrument type to filter (CE, PE, FUT).
@@ -1136,6 +1138,8 @@ const getFnOExpiriesRaw = async (
 export const getFnOExpiries = memoizer(getFnOExpiriesRaw, {
   maxAge: millisecondsTill7(),
   promise: true,
+  length: 2,
+  primitive: true,
 })
 
 /**
@@ -1471,8 +1475,9 @@ export async function placeSyntheticFuturesOrder(
   const { strikeStepSize } = INSTRUMENT_DETAILS[INSTRUMENTS.NIFTY]
   const atmStrike = Math.round(spot / strikeStepSize) * strikeStepSize
 
-  const weeklies = await getFnOExpiries(INSTRUMENTS.NIFTY, "CE")
+  const weeklies = await getFnOExpiries(INSTRUMENTS.NIFTY, "CE");
   const nearest = weeklies[0]
+  logger.info("[placeSyntheticFuturesOrder] weeklies", nearest)
   if (!nearest) {
     logger.error("[placeSyntheticFuturesOrder] no Nifty weekly expiry found")
     return null
@@ -1503,50 +1508,79 @@ export async function placeSyntheticFuturesOrder(
   return { ce: resolved.CE_STRING, pe: resolved.PE_STRING, quantity }
 }
 
+type MatchedPosition = {
+  tradingsymbol: string
+  net_quantity: string
+}
+
+type LedgerPair = {
+  ce?: string
+  pe?: string
+  ceNet?: number
+  peNet?: number
+}
+
+const SYNTHETIC_LOOKBACK_DAYS = 10
+
 /**
- * Tagged synthetic rows from the past week, paired by the strike and expiry on the
- * instrument rather than today's ATM. A pair is returned only when both NRML legs are open.
+ * Open chase_synthfutures CE/PE pairs from the last 10 days whose ledger nets cancel.
+ * A pair is returned only when both Kite NRML quantities match those nets.
+ * expiryOn limits rollover to pairs expiring that day.
  */
 async function findOpenSyntheticPairs(
   kite: KiteConnectInstance,
   expiryOn?: dayjs.Dayjs
 ): Promise<OpenSyntheticPair[]> {
-  const since = dayjs().subtract(7, "day").toDate()
-  const rows = await db
-    .select({ tradingsymbol: transactions.tradingsymbol })
-    .from(transactions)
-    .where(and(eq(transactions.tag, CHASE_SYNTHETIC_TAG), gte(transactions.orderTimestamp, since)))
-
-  const symbols = Array.from(
-    new Set(rows.map(row => row.tradingsymbol).filter((symbol): symbol is string => !!symbol))
+  const result = await db.execute(
+    sql`SELECT * FROM get_matched_ce_pe_positions(${SYNTHETIC_LOOKBACK_DAYS})`
   )
-  if (!symbols.length) return []
+  const rows = result.rows as MatchedPosition[]
+  logger.info("[findOpenSyntheticPairs] ledger rows", rows)
+  if (!rows.length) return []
 
-  const instruments = await getIndexInstruments()
-  const bySymbol = new Map<string, Instrument>(
-    instruments
-      .filter(
-        item =>
-          item.name === INSTRUMENTS.NIFTY &&
-          (item.instrument_type === "CE" || item.instrument_type === "PE")
-      )
-      .map(item => [item.tradingsymbol, item])
-  )
-
-  const groups = new Map<string, { ce?: string; pe?: string }>()
-  for (const symbol of symbols) {
-    const instrument = bySymbol.get(symbol)
-    if (!instrument) continue
-    const expiryDay = toIst(instrument.expiry).startOf("day")
-    if (expiryOn && !expiryDay.isSame(expiryOn, "day")) continue
-    const key = `${instrument.strike}|${expiryDay.format("YYYY-MM-DD")}`
-    const group = groups.get(key) ?? {}
-    if (instrument.instrument_type === "CE") group.ce = symbol
-    if (instrument.instrument_type === "PE") group.pe = symbol
-    groups.set(key, group)
+  const groups = new Map<string, LedgerPair>()
+  for (const row of rows) {
+    if (!row.tradingsymbol) continue
+    const netQty = Number(row.net_quantity)
+    if (!Number.isFinite(netQty)) continue
+    const base = row.tradingsymbol.slice(0, -2)
+    const group = groups.get(base) ?? {}
+    if (row.tradingsymbol.endsWith("CE")) {
+      group.ce = row.tradingsymbol
+      group.ceNet = netQty
+    } else if (row.tradingsymbol.endsWith("PE")) {
+      group.pe = row.tradingsymbol
+      group.peNet = netQty
+    }
+    groups.set(base, group)
   }
 
-  logger.info("[findOpenSyntheticPairs] found groups", groups);
+  let candidates = Array.from(groups.values()).filter(
+    (group): group is Required<LedgerPair> =>
+      !!group.ce && !!group.pe && group.ceNet !== undefined && group.peNet !== undefined
+  )
+  if (!candidates.length) return []
+
+  if (expiryOn) {
+    const instruments = await getIndexInstruments()
+    const bySymbol = new Map<string, Instrument>(
+      instruments
+        .filter(
+          item =>
+            item.name === INSTRUMENTS.NIFTY &&
+            (item.instrument_type === "CE" || item.instrument_type === "PE")
+        )
+        .map(item => [item.tradingsymbol, item])
+    )
+    candidates = candidates.filter(group => {
+      const instrument = bySymbol.get(group.ce)
+      if (!instrument) return false
+      return toIst(instrument.expiry).startOf("day").isSame(expiryOn, "day")
+    })
+  }
+  if (!candidates.length) return []
+
+  logger.info("[findOpenSyntheticPairs] found groups", candidates)
 
   const positions = await kite.getPositions()
   const net = (positions.net ?? []) as Array<{
@@ -1555,24 +1589,27 @@ async function findOpenSyntheticPairs(
     quantity: number
   }>
   const open: OpenSyntheticPair[] = []
-  for (const group of Array.from(groups.values())) {
-    if (!group.ce || !group.pe) continue
+  for (const group of candidates) {
     const cePos = net.find(
-      position =>
-        position.tradingsymbol === group.ce &&
-        position.product === kite.PRODUCT_NRML &&
-        position.quantity !== 0
+      position => position.tradingsymbol === group.ce && position.product === kite.PRODUCT_NRML
     )
     const pePos = net.find(
-      position =>
-        position.tradingsymbol === group.pe &&
-        position.product === kite.PRODUCT_NRML &&
-        position.quantity !== 0
+      position => position.tradingsymbol === group.pe && position.product === kite.PRODUCT_NRML
     )
-    if (!cePos || !pePos) continue
+    if (!cePos || !pePos || cePos.quantity !== group.ceNet || pePos.quantity !== group.peNet) {
+      logger.info("[findOpenSyntheticPairs] quantity mismatch", {
+        ce: group.ce,
+        ceLedger: group.ceNet,
+        ceBroker: cePos?.quantity ?? null,
+        pe: group.pe,
+        peLedger: group.peNet,
+        peBroker: pePos?.quantity ?? null,
+      })
+      continue
+    }
     open.push({ ce: group.ce, pe: group.pe, ceQty: cePos.quantity, peQty: pePos.quantity })
   }
-  logger.info("[findOpenSyntheticPairs] found open pairs", open);
+  logger.info("[findOpenSyntheticPairs] found open pairs", open)
   return open
 }
 
@@ -1587,7 +1624,7 @@ async function closeSyntheticPair(kite: KiteConnectInstance, pair: OpenSynthetic
 }
 
 /**
- * Close every open synthetic pair from the past week.
+ * Close every open synthetic pair from the last 10 days.
  * Both the call and the put must still be open as NRML. A single leftover leg is left alone.
  */
 export async function exitSyntheticFuturesOrder(accessToken: string): Promise<void> {
@@ -1615,8 +1652,10 @@ export async function rollOverSyntheticFutures(accessToken: string): Promise<voi
     return
   }
 
-  const weeklies = await getFnOExpiries(INSTRUMENTS.NIFTY, "CE")
+  const weeklies = await getFnOExpiries(INSTRUMENTS.NIFTY, "CE");
+  
   const nearest = weeklies[0]
+  logger.info("[rollOverSyntheticFutures] weeklies", nearest)
   if (!nearest || !nearestWeeklyExpiresToday(nearest.expiry)) {
     logger.info("[rollOverSyntheticFutures] nearest weekly expiry is not today")
     return
