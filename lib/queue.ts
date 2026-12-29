@@ -250,7 +250,7 @@ export async function addToChaseQueue(user: any) {
       {
         jobId: CHASE_STRATEGY.NIFTY_SPOT,
         repeat: {
-          pattern: "0/30 * 9-15 * * *",
+          pattern: "0/06 * 9-15 * * *",
           startDate: updateSLStart,
           endDate: updateSLEnd,
           tz: "Asia/Kolkata",
