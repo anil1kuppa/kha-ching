@@ -13,7 +13,7 @@ const customFormat = format.printf(
     `[${timestamp}] ${level} ${message} ${formatMeta(meta)}`
 )
 
-// Folds splat args into message so the OTEL transport includes them in the log body.
+// Folds splat args into the message so they appear in the console line Alloy collects.
 const splatIntoMessage = format(info => {
   const splat = (info as any)[Symbol.for("splat")]
   if (splat?.length) {

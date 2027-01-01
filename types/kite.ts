@@ -1,3 +1,5 @@
+import type { KiteOrderStatus, TRANSACTION_TYPE } from "../lib/constants"
+
 export interface KiteProfile {
   user_id: string
   user_name: string
@@ -20,12 +22,12 @@ export interface KiteOrder {
   exchange_order_id?: string | null
   placed_by?: string
   variety?: string //regular
-  status?: "COMPLETE" | "REJECTED" | "CANCELLED" | "OPEN" | "TRIGGER PENDING"
+  status?: KiteOrderStatus
 
   tradingsymbol: string
   exchange: string //NFO
   instrument_token?: number
-  transaction_type: "BUY" | "SELL"
+  transaction_type: TRANSACTION_TYPE
   order_type: string
   product: string
   validity?: string

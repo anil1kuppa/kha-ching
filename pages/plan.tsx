@@ -1,4 +1,4 @@
-import { Box, Container, Link, Paper, TextField } from "@mui/material"
+import { Box, Container, Dialog, DialogActions, DialogContent, DialogTitle, Link, Paper, TextField } from "@mui/material"
 import Accordion from "@mui/material/Accordion"
 import AccordionDetails from "@mui/material/AccordionDetails"
 import AccordionSummary from "@mui/material/AccordionSummary"
@@ -21,7 +21,7 @@ import Layout from "../components/Layout"
 import ATMStraddleTradeForm from "../components/trades/atmStraddle/TradeSetupForm"
 import ATMStrangleTradeForm from "../components/trades/atmStrangle/TradeSetupForm"
 import { getSchedulingStateProps } from "../lib/browserUtils"
-import { EXPIRY_TYPE, INSTRUMENTS, INSTRUMENT_DETAILS, PRODUCT_TYPE, STRATEGIES, STRATEGIES_DETAILS } from "../lib/constants"
+import { EXPIRY_TYPE, INSTRUMENTS, INSTRUMENT_DETAILS, isChaseStrategy, PRODUCT_TYPE, STRATEGIES, STRATEGIES_DETAILS } from "../lib/constants"
 import useUser from "../lib/useUser"
 import { DailyPlansConfig, DailyPlansDayKey } from "../types/misc"
 import { ATM_STRADDLE_CONFIG, ATM_STRANGLE_CONFIG, AvailablePlansConfig } from "../types/plans"
@@ -38,6 +38,22 @@ interface StrategySelection {
   selectedStrategy: STRATEGIES
 }
 
+interface LinkedExecution {
+  id: string
+  runAt: string | null
+  status: string | null
+  strategy: string | null
+  lots: number | null
+}
+
+interface PendingPlanDelete {
+  dayOfWeek: DailyPlansDayKey
+  strategyKey: string
+  name: string
+  config: AvailablePlansConfig
+  executions: LinkedExecution[]
+}
+
 const getDefaultState = (strategy: STRATEGIES): AvailablePlansConfig =>
   ({
     ...STRATEGIES_DETAILS[strategy].defaultFormState,
@@ -49,6 +65,9 @@ const resetDefaultStratState = (): Record<STRATEGIES, AvailablePlansConfig> => {
     [STRATEGIES.ATM_STRADDLE]: getDefaultState(STRATEGIES.ATM_STRADDLE),
     [STRATEGIES.ATM_STRANGLE]: getDefaultState(STRATEGIES.ATM_STRANGLE),
     [STRATEGIES.SUBSCRIBE_CHASE]: getDefaultState(STRATEGIES.SUBSCRIBE_CHASE),
+    [STRATEGIES.SUBSCRIBE_CHASE_SYNTHETIC_FUTURES]: getDefaultState(
+      STRATEGIES.SUBSCRIBE_CHASE_SYNTHETIC_FUTURES
+    ),
   } as Record<STRATEGIES, AvailablePlansConfig>
 }
 
@@ -87,6 +106,7 @@ const Plan = () => {
   const [currentEditStrategy, setCurrentEditStrategy] = useState<STRATEGIES>()
 
   const [stratState, setStratState] = useState(resetDefaultStratState)
+  const [pendingDelete, setPendingDelete] = useState<PendingPlanDelete | null>(null)
 
   const handleOpen = () => {
     setOpen(true)
@@ -153,11 +173,11 @@ const Plan = () => {
     const selectedConfig = stratState[currentEditStrategy!]
     // console.log('commonOnSubmitHandler', selectedConfig)
 
-    if (currentEditStrategy === STRATEGIES.SUBSCRIBE_CHASE) {
+    if (isChaseStrategy(currentEditStrategy)) {
       const chaseConfig = cleanupForRemoteSync({
         ...selectedConfig,
-        strategy: STRATEGIES.SUBSCRIBE_CHASE,
-        name: "Chase",
+        strategy: currentEditStrategy,
+        name: STRATEGIES_DETAILS[currentEditStrategy!].heading,
         instrument: INSTRUMENTS.NIFTY,
         expiryType: EXPIRY_TYPE.CURRENT,
         productType: PRODUCT_TYPE.NRML,
@@ -263,7 +283,7 @@ const Plan = () => {
     const { strategy } = stratConfig
     setCurrentEditStrategy(strategy)
 
-    if (strategy === STRATEGIES.SUBSCRIBE_CHASE) {
+    if (isChaseStrategy(strategy)) {
       setStratState({
         ...stratState,
         [strategy]: {
@@ -271,7 +291,7 @@ const Plan = () => {
           ...stratConfig,
         },
       })
-    } else {
+    } else if ("instrument" in stratConfig) {
       setStratState({
         ...stratState,
         [strategy]: {
@@ -294,14 +314,24 @@ const Plan = () => {
     strategyKey: string
   }) => {
     const stratConfig = dayState[dayOfWeek].strategies[strategyKey]
-    await axios.delete("/api/plan", {
-      // notice the change in payload for delete request
-      data: {
-        dayOfWeek: currentEditDay,
-        config: stratConfig,
-      },
+    const { data } = await axios.delete("/api/plan", {
+      data: { config: stratConfig },
     })
+    setPendingDelete({
+      dayOfWeek,
+      strategyKey,
+      name: stratConfig.name || strategyKey,
+      config: stratConfig,
+      executions: data.executions ?? [],
+    })
+  }
 
+  const confirmDeleteStrategyConfig = async (deleteJobs: boolean) => {
+    if (!pendingDelete) return
+    const { dayOfWeek, strategyKey, config } = pendingDelete
+    await axios.delete("/api/plan", {
+      data: { config: { ...config, confirm: true, deleteJobs } },
+    })
     setDayState({
       ...dayState,
       [dayOfWeek]: {
@@ -317,6 +347,7 @@ const Plan = () => {
           ),
       },
     })
+    setPendingDelete(null)
   }
 
   // useEffect(() => {
@@ -365,8 +396,61 @@ const Plan = () => {
     fn()
   }, [])
 
+  const linkedRuns = pendingDelete?.executions ?? []
+  const shownRuns = linkedRuns.slice(0, 8)
+
   return (
     <Layout>
+      <Dialog open={pendingDelete !== null} onClose={() => setPendingDelete(null)}>
+        <DialogTitle>Delete {pendingDelete?.name}?</DialogTitle>
+        <DialogContent>
+          {linkedRuns.length === 0 ? (
+            <Typography variant="body2">
+              No scheduled runs are linked to this plan. The plan will be removed.
+            </Typography>
+          ) : (
+            <>
+              <Typography variant="body2" style={{ marginBottom: 8 }}>
+                {linkedRuns.length} job run{linkedRuns.length === 1 ? "" : "s"} still reference this
+                plan. Delete plan keeps those runs and clears the link. Delete plan and jobs
+                removes the runs as well.
+              </Typography>
+              {shownRuns.map(run => (
+                <Typography key={run.id} variant="body2">
+                  {run.runAt
+                    ? new Date(run.runAt).toLocaleString("en-IN", {
+                        timeZone: "Asia/Kolkata",
+                        hour12: false,
+                      })
+                    : "no run time"}
+                  {" · "}
+                  {run.strategy ?? "unknown strategy"}
+                  {" · "}
+                  {run.status ?? "no status"}
+                  {" · "}
+                  {run.lots ?? 0} lots
+                </Typography>
+              ))}
+              {linkedRuns.length > shownRuns.length ? (
+                <Typography variant="body2">
+                  and {linkedRuns.length - shownRuns.length} more
+                </Typography>
+              ) : null}
+            </>
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setPendingDelete(null)}>Cancel</Button>
+          <Button color="error" onClick={() => confirmDeleteStrategyConfig(false)}>
+            Delete plan
+          </Button>
+          {linkedRuns.length > 0 ? (
+            <Button color="error" onClick={() => confirmDeleteStrategyConfig(true)}>
+              Delete plan and jobs
+            </Button>
+          ) : null}
+        </DialogActions>
+      </Dialog>
       <Typography variant="h5" component="h1" style={{ marginBottom: 16 }}>
         Your daily trade plan
       </Typography>
@@ -441,7 +525,12 @@ const Plan = () => {
                       })
                     }
                   >
-                    {[STRATEGIES.ATM_STRADDLE, STRATEGIES.ATM_STRANGLE, STRATEGIES.SUBSCRIBE_CHASE].map(strategyKey => (
+                    {[
+                      STRATEGIES.ATM_STRADDLE,
+                      STRATEGIES.ATM_STRANGLE,
+                      STRATEGIES.SUBSCRIBE_CHASE,
+                      STRATEGIES.SUBSCRIBE_CHASE_SYNTHETIC_FUTURES,
+                    ].map(strategyKey => (
                       <MenuItem value={strategyKey} key={`${dayOfWeek}_${strategyKey}`}>
                         {STRATEGIES_DETAILS[strategyKey].heading}
                       </MenuItem>
@@ -497,35 +586,37 @@ const Plan = () => {
                     &lt; cancel and go back
                   </Link>
                 </Typography>
-                {currentEditStrategy === STRATEGIES.SUBSCRIBE_CHASE ? (
+                {isChaseStrategy(currentEditStrategy) ? (
                   <Box sx={{ backgroundColor: "background.paper", p: 3, borderRadius: 1 }}>
-                    <Typography variant="h6" sx={{ mb: 2 }}>Configure Chase</Typography>
+                    <Typography variant="h6" sx={{ mb: 2 }}>
+                      Configure {STRATEGIES_DETAILS[currentEditStrategy].heading}
+                    </Typography>
                     <TextField
                       label="Lots"
                       type="text"
                       inputMode="numeric"
                       inputProps={{ pattern: "[0-9]*" }}
                       value={
-                        (stratState[STRATEGIES.SUBSCRIBE_CHASE] as any)?.lots
-                          ? String((stratState[STRATEGIES.SUBSCRIBE_CHASE] as any).lots)
+                        (stratState[currentEditStrategy] as any)?.lots
+                          ? String((stratState[currentEditStrategy] as any).lots)
                           : ""
                       }
                       onChange={e => {
                         const raw = e.target.value.replace(/[^0-9]/g, "")
                         stratOnChangeHandler(
                           { lots: raw === "" ? 0 : parseInt(raw, 10) } as any,
-                          STRATEGIES.SUBSCRIBE_CHASE
+                          currentEditStrategy
                         )
                       }}
                       onBlur={() => {
-                        const current = (stratState[STRATEGIES.SUBSCRIBE_CHASE] as any)?.lots ?? 0
+                        const current = (stratState[currentEditStrategy] as any)?.lots ?? 0
                         if (current < 1)
-                          stratOnChangeHandler({ lots: 1 } as any, STRATEGIES.SUBSCRIBE_CHASE)
+                          stratOnChangeHandler({ lots: 1 } as any, currentEditStrategy)
                       }}
                       sx={{ mb: 3 }}
                     />
                     <Box sx={{ display: "flex", gap: 2 }}>
-                      <Button variant="contained" onClick={() => commonOnSubmitHandler(stratState[STRATEGIES.SUBSCRIBE_CHASE]!)}>
+                      <Button variant="contained" onClick={() => commonOnSubmitHandler(stratState[currentEditStrategy]!)}>
                         Add
                       </Button>
                       <Button onClick={commonOnCancelHandler}>Cancel</Button>

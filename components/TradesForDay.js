@@ -6,7 +6,7 @@ import router from "next/router"
 import React from "react"
 import useSWR, { mutate } from "swr"
 
-import { STRATEGIES_DETAILS, USER_OVERRIDE } from "../lib/constants"
+import { isChaseStrategy, STRATEGIES_DETAILS, USER_OVERRIDE } from "../lib/constants"
 import ActionButtonOrLoader from "./lib/ActionButtonOrLoader"
 import BrokerOrders from "./lib/brokerOrders"
 import PnLComponent from "./lib/pnlComponent"
@@ -22,7 +22,7 @@ const HeadingWithError = ({ heading, error }) => (
 )
 
 const WrapperComponent = props => {
-  const isChase = props.strategy === "SUBSCRIBE_CHASE"
+  const isChase = isChaseStrategy(props.strategy)
   const jobWasQueued = props.status !== "REJECT" && props.queue?.id
   const { data: jobDetails } = useSWR(
     jobWasQueued && !isChase ? `/api/get_job?id=${props.queue.id}` : null
@@ -39,7 +39,7 @@ const WrapperComponent = props => {
     if (isChase) {
       return (
         <Typography component="p">
-          Chase · Scheduled
+          {strategyDetails.heading} · Scheduled
         </Typography>
       )
     }

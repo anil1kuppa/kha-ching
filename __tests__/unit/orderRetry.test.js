@@ -7,7 +7,7 @@ import {
 } from "../../lib/utils"
 import { syncGetKiteInstance } from "../../lib/kiteUtils"
 import { Promise } from "bluebird"
-import { INSTRUMENTS } from "../../lib/constants"
+import { INSTRUMENTS, TRANSACTION_TYPE } from "../../lib/constants"
 
 jest.setTimeout(ms(60))
 
@@ -155,7 +155,7 @@ test("should handle `placeOrder` NetworkException and then find an existing comp
             exchange: "NFO",
             tradingsymbol: "BANKNIFTY2172234500PE",
             order_type: "MARKET",
-            transaction_type: "SELL",
+            transaction_type: TRANSACTION_TYPE.SELL,
             validity: "DAY",
             product: "MIS",
             quantity: 250,
@@ -189,7 +189,7 @@ test("should handle `placeOrder` NetworkException and then find an existing comp
       tradingsymbol: "BANKNIFTY2172234500PE",
       quantity: 250,
       product: "MIS",
-      transaction_type: "SELL",
+      transaction_type: TRANSACTION_TYPE.SELL,
       exchange: "NFO",
     },
     remoteRetryTimeout: ms(15),
@@ -248,7 +248,7 @@ test("should handle `placeOrder` NetworkException, and then successfully retry w
       tradingsymbol: "BANKNIFTY2172234500PE",
       quantity: 250,
       product: "MIS",
-      transaction_type: "SELL",
+      transaction_type: TRANSACTION_TYPE.SELL,
       exchange: "NFO",
     },
     ensureOrderState: kite.STATUS_COMPLETE,
@@ -297,7 +297,7 @@ test("should handle `placeOrder` NetworkException, and then successfully retry a
             tradingsymbol: "BANKNIFTY2172234500PE",
             quantity: 250,
             product: "MIS",
-            transaction_type: "SELL",
+            transaction_type: TRANSACTION_TYPE.SELL,
             exchange: "NFO",
           },
         ])
@@ -309,7 +309,7 @@ test("should handle `placeOrder` NetworkException, and then successfully retry a
           tradingsymbol: "BANKNIFTY2172234500PE",
           quantity: 250,
           product: "MIS",
-          transaction_type: "SELL",
+          transaction_type: TRANSACTION_TYPE.SELL,
           exchange: "NFO",
         },
       ]),
@@ -338,7 +338,7 @@ test("should handle `placeOrder` NetworkException, and then successfully retry a
       tradingsymbol: "BANKNIFTY2172234500PE",
       quantity: 250,
       product: "MIS",
-      transaction_type: "SELL",
+      transaction_type: TRANSACTION_TYPE.SELL,
       exchange: "NFO",
     },
     ensureOrderState: kite.STATUS_COMPLETE,
@@ -413,7 +413,7 @@ test("freeze qty should work", async () => {
           tradingsymbol: "BANKNIFTY2172234500PE",
           quantity: 250,
           product: "MIS",
-          transaction_type: "SELL",
+          transaction_type: TRANSACTION_TYPE.SELL,
           exchange: "NFO",
         },
       ])
@@ -437,7 +437,7 @@ test("freeze qty should work", async () => {
       tradingsymbol: "BANKNIFTY2172234500PE",
       quantity: 250,
       product: "MIS",
-      transaction_type: "SELL",
+      transaction_type: TRANSACTION_TYPE.SELL,
       exchange: "NFO",
     },
     ensureOrderState: kite.STATUS_COMPLETE,

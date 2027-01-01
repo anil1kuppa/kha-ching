@@ -18,16 +18,29 @@ import type {
   Variety,
 } from "kiteconnect"
 
-import { eq } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import logger from "./logger"
 import type { COMPLETED_BY_TAG } from "./constants"
-import { EXPIRY_TYPE, INSTRUMENT_DETAILS, USER_OVERRIDE, STATUS_TRIGGER_PENDING, type INSTRUMENTS } from "./constants"
+import {
+  CHASE_STATUS,
+  CHASE_STATUS_ID,
+  CHASE_SYNTHETIC_TAG,
+  EXPIRY_TYPE,
+  INSTRUMENT_DETAILS,
+  INSTRUMENTS,
+  NIFTY_SPOT_INSTRUMENT,
+  ORDER_STATUS,
+  STRATEGIES,
+  TRANSACTION_TYPE,
+  USER_OVERRIDE,
+} from "./constants"
 import { db } from "./drizzle"
 import { allSettled } from "./es6-promise"
+import { getChaseStatus, getSubscribeChaseJob } from "./drizzleDbUtils"
 import { jobExecutions } from "./schema"
 import type { KiteOrder } from "../types/kite"
 import type { SignalXUser } from "../types/misc"
-import { millisecondsTill7, closest, delay, finiteStateChecker, orderStateChecker, RemoteRetryTimeoutError, withRemoteRetry, isMockOrder, ms } from "./utils"
+import { millisecondsTill7, closest, delay, finiteStateChecker, orderStateChecker, RemoteRetryTimeoutError, withRemoteRetry, isMockOrder, ms, toIst } from "./utils"
 
 dayjs.extend(isSameOrBefore)
 
@@ -47,11 +60,13 @@ type KiteConnectInstance = InstanceType<typeof KiteConnect>
  *
  * @param candles - Array of candle data with open/high/low/close/volume
  * @param prevEMA - Previous EMA value, if available (for incremental calculation)
+ * @param tradingsymbol - Symbol being calculated, included in the result log
  * @returns Object with ema, highestHigh, lowestLow, lastClose or null if insufficient data
  */
 export const calculate40EMA = (
   candles: HistoricalData[],
-  prevEMA: number | null = null
+  prevEMA: number | null = null,
+  tradingsymbol?: string
 ): {
   ema: number
   highestHigh: number
@@ -99,12 +114,13 @@ export const calculate40EMA = (
   } else {
     ema = hlcValues[hlcValues.length - 1] * multiplier + prevEMA * (1 - multiplier)
   }
- logger.info("[kiteUtils.calculate40EMA]: Calculated EMA", {
+  logger.info("[kiteUtils.calculate40EMA]: Calculated EMA", {
+    tradingsymbol,
     ema,
     highestHigh,
     lowestLow,
     lastClose,
-  });
+  })
 
   return {
     ema: Math.round(ema),
@@ -217,11 +233,15 @@ export async function calculateEma(
 
   if (prevEma === null) {
     // If no previous EMA, we need at least 40 candles to calculate the initial SMA
-candles = await kite.getHistoricalData(
-      instrumentToken,
-      "60minute",
-      now.subtract(50, "day").toDate(),
-      now.toDate()
+    candles = await withRemoteRetry(
+      () =>
+        kite.getHistoricalData(
+          instrumentToken,
+          "60minute",
+          now.subtract(50, "day").toDate(),
+          now.toDate()
+        ),
+      ms(40)
     )
 
     if (!Array.isArray(candles) || candles.length < 40) {
@@ -236,11 +256,15 @@ candles = await kite.getHistoricalData(
     }
   } else {
     // If we have a previous EMA, we can calculate the new EMA with just the latest candle, but we still need to fetch the latest candle to get the current price and high/low for the day
-    candles = await kite.getHistoricalData(
-      instrumentToken,
-      "60minute",
-      now.subtract(4, "day").toDate(),
-      now.toDate()
+    candles = await withRemoteRetry(
+      () =>
+        kite.getHistoricalData(
+          instrumentToken,
+          "60minute",
+          now.subtract(4, "day").toDate(),
+          now.toDate()
+        ),
+      ms(40)
     )
 
     if (!Array.isArray(candles) || candles.length === 0) {
@@ -264,7 +288,7 @@ candles = await kite.getHistoricalData(
     throw new Error(`Unexpected Kite historical candle response for ${instrument.tradingsymbol}`)
   }
 
-  return calculate40EMA(candles, prevEma)
+  return calculate40EMA(candles, prevEma, instrument.tradingsymbol)
 }
 
 /**
@@ -1104,6 +1128,8 @@ const getFnOExpiriesRaw = async (
 
 /**
  * Memoized FnO expiry instrument lookup for the configured underlying and type.
+ * length is set explicitly because default parameters make function.length 0,
+ * and memoizee then ignores every argument.
  *
  * @param nfoSymbol - Underlying symbol such as NIFTY, BANKNIFTY, or FINNIFTY.
  * @param instrumentType - Instrument type to filter (CE, PE, FUT).
@@ -1112,6 +1138,8 @@ const getFnOExpiriesRaw = async (
 export const getFnOExpiries = memoizer(getFnOExpiriesRaw, {
   maxAge: millisecondsTill7(),
   promise: true,
+  length: 2,
+  primitive: true,
 })
 
 /**
@@ -1171,14 +1199,14 @@ export async function getCompletedOrdersbyTag(
       (prev: Record<string, { points: number; quantity: number }>, curr: any) => {
         if (!prev[curr.tradingsymbol]) {
           prev[curr.tradingsymbol] = {
-            points: curr.transaction_type === "SELL" ? curr.average_price : -1 * curr.average_price,
-            quantity: curr.transaction_type === "SELL" ? -1 * curr.quantity : curr.quantity,
+            points: curr.transaction_type === TRANSACTION_TYPE.SELL ? curr.average_price : -1 * curr.average_price,
+            quantity: curr.transaction_type === TRANSACTION_TYPE.SELL ? -1 * curr.quantity : curr.quantity,
           }
         } else {
           prev[curr.tradingsymbol].points +=
-            curr.transaction_type === "SELL" ? curr.average_price : -1 * curr.average_price
+            curr.transaction_type === TRANSACTION_TYPE.SELL ? curr.average_price : -1 * curr.average_price
           prev[curr.tradingsymbol].quantity +=
-            curr.transaction_type === "SELL" ? -1 * curr.quantity : curr.quantity
+            curr.transaction_type === TRANSACTION_TYPE.SELL ? -1 * curr.quantity : curr.quantity
         }
         return prev
       },
@@ -1221,7 +1249,7 @@ export async function cancelOrder(
     o =>
       o.tradingsymbol === tradingsymbol &&
       o.transaction_type === transactionType &&
-      o.status === STATUS_TRIGGER_PENDING
+      o.status === ORDER_STATUS.TRIGGER_PENDING
   )
   if (!orderToCancel) {
     logger.warn(
@@ -1265,7 +1293,7 @@ export async function placeSL(
     logger.warn(`[placeSL] No open position found for ${tradingsymbol}`)
     return
   }
-  const actualTransactionType = position.quantity > 0 ? "SELL" : "BUY"
+  const actualTransactionType = position.quantity > 0 ? TRANSACTION_TYPE.SELL : TRANSACTION_TYPE.BUY
   if (actualTransactionType !== transactionType) {
     logger.error(
       `[placeSL] Transaction type mismatch for ${tradingsymbol}: expected ${actualTransactionType}, got ${transactionType}`
@@ -1273,13 +1301,13 @@ export async function placeSL(
     return
   }
 
-  const price = transactionType === "BUY" ? stoploss + 5 : stoploss - 5
+  const price = transactionType === TRANSACTION_TYPE.BUY ? stoploss + 5 : stoploss - 5
   const orders = (await kite.getOrders()) as Order[]
   const existingSL = orders.find(
     o =>
       o.tradingsymbol === tradingsymbol &&
       o.transaction_type === transactionType &&
-      o.status === STATUS_TRIGGER_PENDING
+      o.status === ORDER_STATUS.TRIGGER_PENDING
   )
 
   if (existingSL) {
@@ -1300,8 +1328,8 @@ export async function placeSL(
   }
 
   const stoplossBreached =
-    (transactionType === "BUY" && stoploss < ltp) ||
-    (transactionType === "SELL" && stoploss > ltp)
+    (transactionType === TRANSACTION_TYPE.BUY && stoploss < ltp) ||
+    (transactionType === TRANSACTION_TYPE.SELL && stoploss > ltp)
 
   if (stoplossBreached) {
     logger.warn(`[placeSL] Stoploss ${stoploss} already breached for ${tradingsymbol}, placing market order`)
@@ -1310,9 +1338,8 @@ export async function placeSL(
       exchange: kite.EXCHANGE_NFO,
       transaction_type: transactionType,
       quantity,
-      order_type: kite.ORDER_TYPE_LIMIT,
+      order_type: kite.ORDER_TYPE_MARKET,
       product: kite.PRODUCT_NRML,
-      price: ltp,
       tag: "chase",
     } as PlaceOrderParams)
   } else {
@@ -1368,4 +1395,291 @@ export async function getNetPositionQty(kite: any, tradingsymbol: string): Promi
   const positions = await kite.getPositions()
   const net = (positions.net as any[]).find((p: any) => p.tradingsymbol === tradingsymbol)
   return net?.quantity ?? 0
+}
+
+type OpenSyntheticPair = {
+  ce: string
+  pe: string
+  ceQty: number
+  peQty: number
+}
+
+function isStrikePair(
+  value: TradingSymbolInterface | StrikeInterface | null
+): value is StrikeInterface {
+  return !!value && "CE_STRING" in value && "PE_STRING" in value
+}
+
+function nearestWeeklyExpiresToday(expiry: Date | string): boolean {
+  return toIst(expiry).startOf("day").isSame(toIst(new Date()).startOf("day"), "day")
+}
+
+/**
+ * Place one NFO market leg, splitting it when quantity exceeds the Nifty freeze limit.
+ * MOCK_ORDERS logs the payload and does not call Kite.
+ */
+async function placeSyntheticMarketLeg(
+  kite: KiteConnectInstance,
+  tradingsymbol: string,
+  transactionType: TRANSACTION_TYPE,
+  quantity: number
+): Promise<void> {
+  const { freezeQty } = INSTRUMENT_DETAILS[INSTRUMENTS.NIFTY]
+  let remaining = quantity
+  while (remaining > 0) {
+    const qty = Math.min(freezeQty, remaining)
+    const order = {
+      tradingsymbol,
+      exchange: kite.EXCHANGE_NFO,
+      transaction_type: transactionType,
+      quantity: qty,
+      order_type: kite.ORDER_TYPE_MARKET,
+      product: kite.PRODUCT_NRML,
+      tag: CHASE_SYNTHETIC_TAG,
+      market_protection: -1,
+    }
+    if (isMockOrder()) {
+      logger.info(`[syntheticFutures] mock order ${JSON.stringify(order)}`)
+    } else {
+      await placeOrder(kite, kite.VARIETY_REGULAR, order as PlaceOrderParams)
+    }
+    remaining -= qty
+  }
+}
+
+/**
+ * Open a Nifty weekly synthetic future.
+ * Long buys the ATM call and sells the ATM put. Short does the reverse.
+ * On expiry day, or when expiryOverride is NEXT, the pair is the following week.
+ * Lot size comes from today's SUBSCRIBE_CHASE_SYNTHETIC_FUTURES execution.
+ */
+export async function placeSyntheticFuturesOrder(
+  accessToken: string,
+  status: string,
+  expiryOverride?: EXPIRY_TYPE
+): Promise<{ ce: string; pe: string; quantity: number } | null> {
+  if (status !== CHASE_STATUS.LONG && status !== CHASE_STATUS.SHORT) {
+    logger.info(`[placeSyntheticFuturesOrder] status ${status} is not long or short`)
+    return null
+  }
+
+  const subscribeChaseJob = await getSubscribeChaseJob(STRATEGIES.SUBSCRIBE_CHASE_SYNTHETIC_FUTURES)
+  const lots = subscribeChaseJob?.lots ?? 0
+  if (lots <= 0) {
+    logger.info("[placeSyntheticFuturesOrder] no synthetic lots scheduled today")
+    return null
+  }
+
+  const kite = getKiteInstance(accessToken)
+  const spot = await getInstrumentPrice(kite, NIFTY_SPOT_INSTRUMENT.tradingsymbol, "NSE")
+  const { strikeStepSize } = INSTRUMENT_DETAILS[INSTRUMENTS.NIFTY]
+  const atmStrike = Math.round(spot / strikeStepSize) * strikeStepSize
+
+  const weeklies = await getFnOExpiries(INSTRUMENTS.NIFTY, "CE");
+  const nearest = weeklies[0]
+  logger.info("[placeSyntheticFuturesOrder] weeklies", nearest)
+  if (!nearest) {
+    logger.error("[placeSyntheticFuturesOrder] no Nifty weekly expiry found")
+    return null
+  }
+  const expiry =
+    expiryOverride === EXPIRY_TYPE.NEXT || nearestWeeklyExpiresToday(nearest.expiry)
+      ? EXPIRY_TYPE.NEXT
+      : EXPIRY_TYPE.CURRENT
+
+  const resolved = await getExpiryTradingSymbol({
+    nfoSymbol: INSTRUMENTS.NIFTY,
+    strike: atmStrike,
+    expiry,
+  })
+  if (!isStrikePair(resolved)) {
+    logger.error(`[placeSyntheticFuturesOrder] no CE/PE for strike ${atmStrike} expiry ${expiry}`)
+    return null
+  }
+
+  const quantity = lots * resolved.LOT_SIZE
+  const ceSide = status === CHASE_STATUS.LONG ? TRANSACTION_TYPE.BUY : TRANSACTION_TYPE.SELL
+  const peSide = status === CHASE_STATUS.LONG ? TRANSACTION_TYPE.SELL : TRANSACTION_TYPE.BUY
+  logger.info(
+    `[placeSyntheticFuturesOrder] ${status} ${resolved.CE_STRING} ${ceSide} / ${resolved.PE_STRING} ${peSide} qty ${quantity}`
+  )
+  await placeSyntheticMarketLeg(kite, resolved.CE_STRING, ceSide, quantity)
+  await placeSyntheticMarketLeg(kite, resolved.PE_STRING, peSide, quantity)
+  return { ce: resolved.CE_STRING, pe: resolved.PE_STRING, quantity }
+}
+
+type MatchedPosition = {
+  tradingsymbol: string
+  net_quantity: string
+}
+
+type LedgerPair = {
+  ce?: string
+  pe?: string
+  ceNet?: number
+  peNet?: number
+}
+
+const SYNTHETIC_LOOKBACK_DAYS = 10
+
+/**
+ * Open chase_synthfutures CE/PE pairs from the last 10 days whose ledger nets cancel.
+ * A pair is returned only when both Kite NRML quantities match those nets.
+ * expiryOn limits rollover to pairs expiring that day.
+ */
+async function findOpenSyntheticPairs(
+  kite: KiteConnectInstance,
+  expiryOn?: dayjs.Dayjs
+): Promise<OpenSyntheticPair[]> {
+  const result = await db.execute(
+    sql`SELECT * FROM get_matched_ce_pe_positions(${SYNTHETIC_LOOKBACK_DAYS})`
+  )
+  const rows = result.rows as MatchedPosition[]
+  logger.info("[findOpenSyntheticPairs] ledger rows", rows)
+  if (!rows.length) return []
+
+  const groups = new Map<string, LedgerPair>()
+  for (const row of rows) {
+    if (!row.tradingsymbol) continue
+    const netQty = Number(row.net_quantity)
+    if (!Number.isFinite(netQty)) continue
+    const base = row.tradingsymbol.slice(0, -2)
+    const group = groups.get(base) ?? {}
+    if (row.tradingsymbol.endsWith("CE")) {
+      group.ce = row.tradingsymbol
+      group.ceNet = netQty
+    } else if (row.tradingsymbol.endsWith("PE")) {
+      group.pe = row.tradingsymbol
+      group.peNet = netQty
+    }
+    groups.set(base, group)
+  }
+
+  let candidates = Array.from(groups.values()).filter(
+    (group): group is Required<LedgerPair> =>
+      !!group.ce && !!group.pe && group.ceNet !== undefined && group.peNet !== undefined
+  )
+  if (!candidates.length) return []
+
+  if (expiryOn) {
+    const instruments = await getIndexInstruments()
+    const bySymbol = new Map<string, Instrument>(
+      instruments
+        .filter(
+          item =>
+            item.name === INSTRUMENTS.NIFTY &&
+            (item.instrument_type === "CE" || item.instrument_type === "PE")
+        )
+        .map(item => [item.tradingsymbol, item])
+    )
+    candidates = candidates.filter(group => {
+      const instrument = bySymbol.get(group.ce)
+      if (!instrument) return false
+      return toIst(instrument.expiry).startOf("day").isSame(expiryOn, "day")
+    })
+  }
+  if (!candidates.length) return []
+
+  logger.info("[findOpenSyntheticPairs] found groups", candidates)
+
+  const positions = await kite.getPositions()
+  const net = (positions.net ?? []) as Array<{
+    tradingsymbol: string
+    product: string
+    quantity: number
+  }>
+  const open: OpenSyntheticPair[] = []
+  for (const group of candidates) {
+    const cePos = net.find(
+      position => position.tradingsymbol === group.ce && position.product === kite.PRODUCT_NRML
+    )
+    const pePos = net.find(
+      position => position.tradingsymbol === group.pe && position.product === kite.PRODUCT_NRML
+    )
+    if (!cePos || !pePos || cePos.quantity !== group.ceNet || pePos.quantity !== group.peNet) {
+      logger.info("[findOpenSyntheticPairs] quantity mismatch", {
+        ce: group.ce,
+        ceLedger: group.ceNet,
+        ceBroker: cePos?.quantity ?? null,
+        pe: group.pe,
+        peLedger: group.peNet,
+        peBroker: pePos?.quantity ?? null,
+      })
+      continue
+    }
+    open.push({ ce: group.ce, pe: group.pe, ceQty: cePos.quantity, peQty: pePos.quantity })
+  }
+  logger.info("[findOpenSyntheticPairs] found open pairs", open)
+  return open
+}
+
+async function closeSyntheticPair(kite: KiteConnectInstance, pair: OpenSyntheticPair): Promise<void> {
+  const ceSide = pair.ceQty > 0 ? TRANSACTION_TYPE.SELL : TRANSACTION_TYPE.BUY
+  const peSide = pair.peQty > 0 ? TRANSACTION_TYPE.SELL : TRANSACTION_TYPE.BUY
+  logger.info(
+    `[exitSyntheticFuturesOrder] closing ${pair.ce} qty ${pair.ceQty} and ${pair.pe} qty ${pair.peQty}`
+  )
+  await placeSyntheticMarketLeg(kite, pair.ce, ceSide, Math.abs(pair.ceQty))
+  await placeSyntheticMarketLeg(kite, pair.pe, peSide, Math.abs(pair.peQty))
+}
+
+/**
+ * Close every open synthetic pair from the last 10 days.
+ * Both the call and the put must still be open as NRML. A single leftover leg is left alone.
+ */
+export async function exitSyntheticFuturesOrder(accessToken: string): Promise<void> {
+  const kite = getKiteInstance(accessToken)
+  const pairs = await findOpenSyntheticPairs(kite)
+  if (!pairs.length) {
+    logger.info("[exitSyntheticFuturesOrder] no open synthetic pair")
+    return
+  }
+  for (const pair of pairs) {
+    await closeSyntheticPair(kite, pair)
+  }
+}
+
+/**
+ * On weekly expiry, flatten the expiring synthetic and open the next week's pair
+ * on the same long or short side. A second call the same minute sees today's exit
+ * orders for that pair and does not close or open it again.
+ */
+export async function rollOverSyntheticFutures(accessToken: string): Promise<void> {
+  const chase = await getChaseStatus(CHASE_STATUS_ID.NIFTY_SPOT)
+  const status = chase?.status
+  if (status !== CHASE_STATUS.LONG && status !== CHASE_STATUS.SHORT) {
+    logger.info(`[rollOverSyntheticFutures] status ${status ?? "none"} is not an open position`)
+    return
+  }
+
+  const weeklies = await getFnOExpiries(INSTRUMENTS.NIFTY, "CE");
+  
+  const nearest = weeklies[0]
+  logger.info("[rollOverSyntheticFutures] weeklies", nearest)
+  if (!nearest || !nearestWeeklyExpiresToday(nearest.expiry)) {
+    logger.info("[rollOverSyntheticFutures] nearest weekly expiry is not today")
+    return
+  }
+
+  const kite = getKiteInstance(accessToken)
+  const expiring = await findOpenSyntheticPairs(kite, toIst(nearest.expiry).startOf("day"))
+  if (!expiring.length) {
+    logger.info("[rollOverSyntheticFutures] no open pair expiring today")
+    return
+  }
+
+  const orders = (await kite.getOrders()) as Order[]
+  const expiringSymbols = new Set(expiring.flatMap(pair => [pair.ce, pair.pe]))
+  const exitAlreadySent = orders.some(
+    order => order.tag === CHASE_SYNTHETIC_TAG && expiringSymbols.has(order.tradingsymbol)
+  )
+  if (exitAlreadySent) {
+    logger.info("[rollOverSyntheticFutures] expiring pair already closed today")
+    return
+  }
+
+  for (const pair of expiring) {
+    await closeSyntheticPair(kite, pair)
+  }
+  await placeSyntheticFuturesOrder(accessToken, status, EXPIRY_TYPE.NEXT)
 }

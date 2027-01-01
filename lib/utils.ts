@@ -4,6 +4,7 @@ import type { KiteOrder } from "../types/kite"
 import {
   ERROR_STRINGS,
   EXIT_STRATEGIES,
+  NIFTY_SPOT_INSTRUMENT,
   TRADES,
 } from "./constants"
 import { getLatestAccessToken, storeAccessToken } from "./drizzleDbUtils"
@@ -22,6 +23,7 @@ dayjs.extend(isSameOrBefore)
 const MOCK_ORDERS = process.env.MOCK_ORDERS ? JSON.parse(process.env.MOCK_ORDERS) : false
 const KITE_API_KEY = process.env.KITE_API_KEY
 const SLACK_WEBHOOK_URL = process.env.SLACK_WEBHOOK_URL ?? ""
+const SLACK_WEBHOOK_URL_NIFTY_SPOT = process.env.SLACK_WEBHOOK_URL_NIFTY_SPOT ?? ""
 
 /**
  * Log an object as pretty JSON at info level.
@@ -58,24 +60,27 @@ export const secondsTill7 = (): number => {
 export const millisecondsTill7 = (): number => secondsTill7() * 1000
 
 /**
- * Post a simple text message to configured Slack Incoming Webhook URL.
- * Uses `axios` for HTTP requests and `logger` for structured logs.
+ * Post a simple text message to a Slack Incoming Webhook.
+ * Nifty spot (NIFTY 50) uses SLACK_WEBHOOK_URL_NIFTY_SPOT. Everything else uses SLACK_WEBHOOK_URL.
  */
-export async function postToSlack(message: string): Promise<void> {
-  if (!SLACK_WEBHOOK_URL) {
-    logger.warn("[postToSlack] SLACK_WEBHOOK_URL not configured")
+export async function postToSlack(message: string, tradingsymbol?: string): Promise<void> {
+  const isSpot = tradingsymbol === NIFTY_SPOT_INSTRUMENT.tradingsymbol
+  const webhookUrl = isSpot ? SLACK_WEBHOOK_URL_NIFTY_SPOT : SLACK_WEBHOOK_URL
+  const webhookName = isSpot ? "SLACK_WEBHOOK_URL_NIFTY_SPOT" : "SLACK_WEBHOOK_URL"
+  if (!webhookUrl) {
+    logger.warn(`[postToSlack] ${webhookName} not configured`)
     return
   }
 
   try {
     await axios.post(
-      SLACK_WEBHOOK_URL,
+      webhookUrl,
       { text: message },
       { headers: { "Content-Type": "application/json" } }
     )
-    logger.info("[postToSlack] Message posted to Slack successfully")
+    logger.info(`[postToSlack] Message posted via ${webhookName}`)
   } catch (error) {
-    logger.error("[postToSlack] Error posting message to Slack", error)
+    logger.error(`[postToSlack] Error posting message via ${webhookName}`, error)
   }
 }
 

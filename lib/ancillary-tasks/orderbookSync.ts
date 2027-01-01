@@ -9,7 +9,7 @@ async function orderbookSync({ user }: { user: SignalXUser }): Promise<any> {
   try {
     const kite = syncGetKiteInstance(user)
     const allOrders = await withRemoteRetry(() => kite.getOrders())
-    const completedOrders = allOrders.filter(order => order.status === "COMPLETE")
+    const completedOrders = allOrders.filter(order => order.status === "COMPLETE" && order.order_id)
     if (completedOrders.length > 0) {
       logger.info(`Completed orders in ancillary queue`, completedOrders)
       await insertMultipleTransactions(completedOrders.map((order: KiteOrder) => ({

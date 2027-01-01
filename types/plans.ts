@@ -103,10 +103,12 @@ export interface SUBSCRIBE_CHASE_CONFIG {
   id?: string
   name?: string
   lots: number
-  strategy: STRATEGIES.SUBSCRIBE_CHASE
+  strategy: STRATEGIES.SUBSCRIBE_CHASE | STRATEGIES.SUBSCRIBE_CHASE_SYNTHETIC_FUTURES
   dayOfWeek?: string
   runAt?: string
   runNow?: boolean
+  isAutoSquareOffEnabled: boolean
+  squareOffTime: string | undefined
 }
 
 export type AvailablePlansConfig =

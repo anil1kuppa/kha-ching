@@ -30,18 +30,6 @@ Dec 15 03:44:14 [kha-ching] [34m│[0m │ └── ✕ unmet peer react@"^16
 Dec 15 03:44:14 [kha-ching] [34m│[0m └─┬ swr 0.4.2
 Dec 15 03:44:14 [kha-ching] [34m│[0m   └── ✕ unmet peer react@"^16.11.0 || ^17.0.0": found 18.3.1
 
-Dec 15 03:50:50 [kha-ching] > kha-ching@0.1.0 start /workspace
-Dec 15 03:50:50 [kha-ching] > node ./bootup.js & TZ=Asia/Kolkata next start -H 0.0.0.0 -p ${PORT:-8080}
-Dec 15 03:50:50 [kha-ching] 
-Dec 15 03:50:53 [kha-ching]  ⚠ Invalid next.config.js options detected: 
-Dec 15 03:50:53 [kha-ching]  ⚠     Unrecognized key(s) in object: 'disable', 'dest'
-Dec 15 03:50:53 [kha-ching]  ⚠ See more info here: https://nextjs.org/docs/messages/invalid-next-config
-Dec 15 03:50:53 [kha-ching]   ▲ Next.js 13.5.11
-
-> [PWA] PWA support is disabled
-   Using external babel configuration from /Users/anil.kuppa/Personal/Projects/kha-ching/babel.config.js
- ⚠ It looks like there is a custom Babel configuration can be removed .
- ⨯ Failed to patch lockfile, please try uninstalling and reinstalling next in this workspace
-TypeError: Cannot read properties of undefined (reading 'os')
-    at fetchPkgInfo (/Users/anil.kuppa/Personal/Projects/kha-ching/node_modules/.pnpm/next@13.5.11_@babel+core@7.28.5_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/next/dist/lib/patch-incorrect-lockfile.js:72:25)
-    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+2026-11-11 13:15:00.078 info [2026-11-11T13:15:00] info [processCalculateEMA] calculating EMA for NIFTY26NOVFUT with prev EMA 24536 and accepted prev EMA 24536  
+2026-11-11 13:15:00.592 error [2026-11-11T13:15:00] error No response from server with error code: ETIMEDOUT {"message":"No response from server with error code: ETIMEDOUT","error_type":"NetworkException","data":null} 
+POST body {"name":"Chase","strategy":"SUBSCRIBE_CHASE","instrument":"NIFTY","expiryType":"CURRENT","productType":"NRML","dayOfWeek":"MONDAY","runAt":"2026-10-12T00:47:00+07:00","squareOffTime":"2026-10-12T16:50:00+07:00","lots":4,"isMaxProfitEnabled":false,"isMaxLossEnabled":false,"takeTradeIrrespectiveSkew":false,"isAutoSquareOffEnabled":true,"runNow":true,"planRef":"101344bd-c1ce-45ee-86ca-fd8dadcef183"}

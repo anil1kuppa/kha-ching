@@ -8,6 +8,7 @@ import {
   type INSTRUMENTS,
   PRODUCT_TYPE,
   STRANGLE_ENTRY_STRATEGIES,
+  TRANSACTION_TYPE,
   VOLATILITY_TYPE,
 } from "../constants"
 import { doSquareOffPositions } from "../exit-strategies/autoSquareOff"
@@ -284,7 +285,7 @@ async function atmStrangle(args: ATM_STRANGLE_TRADE) {
           lotSize,
           user: user!,
           orderTag: orderTag!,
-          transactionType: kite.TRANSACTION_TYPE_BUY,
+          transactionType: TRANSACTION_TYPE.BUY,
           productType,
         })
       )
@@ -301,8 +302,8 @@ async function atmStrangle(args: ATM_STRANGLE_TRADE) {
         productType,
         transactionType:
           volatilityType === VOLATILITY_TYPE.SHORT
-            ? kite.TRANSACTION_TYPE_SELL
-            : kite.TRANSACTION_TYPE_BUY,
+            ? TRANSACTION_TYPE.SELL
+            : TRANSACTION_TYPE.BUY,
       })
     )
 

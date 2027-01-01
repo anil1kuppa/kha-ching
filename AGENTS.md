@@ -2,6 +2,14 @@
 
 Algorithmic trading toolkit for systematic intraday trading on Indian stock markets via Zerodha's Kite Connect API.
 
+## Agent rules
+
+- Use `pnpm`, not `npm`.
+- New code is TypeScript. Types live in `types/`.
+- Do not place live broker orders. Development must run with `MOCK_ORDERS=true`.
+- Market timezone is `Asia/Kolkata`. Do not change trading-time logic to UTC.
+- Do not commit `.env` or broker credentials.
+
 ## Tech Stack
 
 - **Framework:** Next.js 16 (App + API routes), React 18, Material-UI 5
@@ -40,22 +48,25 @@ Trade execution is fully decoupled via BullMQ queues defined in `lib/queue.ts`:
 - **ancillaryQueue** — Orderbook sync and housekeeping (`lib/queue-processor/ancillaryQueue.ts`)
 - **targetPnLQueue** — Profit target logic (`lib/queue-processor/targetPnLQueue.ts`)
 - **squareOffQueue** — Forced position closure (`lib/queue-processor/squareOffQueue.js`)
+- **chaseQueue** — Subscribe & Chase EMA, entry, trailing SL, and rollover (`lib/queue-processor/chaseQueue.ts`)
 
 ### Database Schema (`lib/schema.ts`)
 
-Three main tables managed by Drizzle ORM:
+Main tables managed by Drizzle ORM:
 - `tradePlans` — User-defined trade strategies and parameters
 - `jobExecutions` — BullMQ job lifecycle tracking (plan reference FK)
 - `accesstoken` — Zerodha session tokens
+- `chase_status` — Open Subscribe & Chase position (side, symbol, stoploss, entry)
+- `chase_log` — Chase fills
+- `ema` — Hourly 40-EMA snapshots used by Chase
 
 Query helpers live in `lib/drizzleDbUtils.ts`.
 
-### Trading Strategies (`lib/strategies/`)
+### Trading Strategies
 
-- `atmStraddle.ts` — ATM straddle (simultaneous PE + CE)
-- `strangle.ts` — Strangle (offset strikes)
-
-Each strategy resolves strikes, places orders, and schedules exit jobs.
+- `atmStraddle.ts` (`lib/strategies/`) — ATM straddle (simultaneous PE + CE). Resolves strikes, places orders, and schedules exit jobs.
+- `strangle.ts` (`lib/strategies/`) — Strangle (offset strikes). Resolves strikes, places orders, and schedules exit jobs.
+- **Subscribe & Chase** (`STRATEGIES.SUBSCRIBE_CHASE`) — Nifty futures trend strategy. Not under `lib/strategies/`. Signal logic is in `lib/chaseSignal.ts`; the BullMQ worker is `lib/queue-processor/chaseQueue.ts`. It recomputes the 40-period EMA on hourly candles, enters when price crosses that EMA, trails the stop-loss, and rolls the futures contract. Entry, exit, and SL updates are posted to Slack. Orders use the `chase` tag.
 
 ### Exit Strategies (`lib/exit-strategies/`)
 
@@ -117,7 +128,7 @@ Test setup: `__tests__/setupEnv.ts`. Coverage collected from `pages/**` and `lib
 
 ## Important Domain Notes
 
-- All trading is Indian derivatives (Nifty, BankNifty, FinNifty options)
+- Option strategies trade Nifty, BankNifty, and FinNifty. Subscribe & Chase trades Nifty futures only.
 - Market timezone is `Asia/Kolkata` (IST) — always set `TZ` env var
 - `MOCK_ORDERS=true` must be set in development to avoid real order placement
 - Zerodha access tokens are stored in the `accesstoken` DB table and in encrypted session cookies
@@ -132,7 +143,8 @@ lib/
   drizzleDbUtils.ts  # Query helpers (Drizzle ORM wrappers)
   queue.ts           # BullMQ queue instances
   queue-processor/   # Job handlers per queue
-  strategies/        # Entry strategy logic
+  strategies/        # ATM straddle and strangle entry logic
+  chaseSignal.ts     # Subscribe & Chase signal generation
   exit-strategies/   # Exit/stop-loss logic
   watchers/          # Continuous order watchers (SLM, SLL)
   kiteUtils.ts       # Kite Connect wrapper
